@@ -19,6 +19,7 @@ using Automation=ComPtr<IUIAutomation>;
 struct Anchor {double x;int bottom;};
 std::mutex anchorsMu;
 std::map<std::wstring, Anchor> anchors;
+bool isAgentGroupBrowserWindow(HWND w);
 std::wstring family(HWND w){
     if(!w||!IsWindowVisible(w)||IsIconic(w))return {};
     DWORD pid=0;GetWindowThreadProcessId(w,&pid);
@@ -28,8 +29,14 @@ std::wstring family(HWND w){
     BOOL valid=QueryFullProcessImageNameW(h,0,buf,&n);CloseHandle(h);
     if(!valid)return {};
     std::wstring path(buf,n);CharLowerBuffW(path.data(),n);
-    return std::wstring(appFamily(path));
-
+    wchar_t title[512]{};
+    int tlen=GetWindowTextW(w,title,512);
+    auto fam=appFamilyForWindow(path,std::wstring_view(title,tlen>0?size_t(tlen):0));
+    if(fam==L"agent-group"){
+        auto exe=std::wstring_view(path).substr(std::wstring_view(path).find_last_of(L"\\/")+1);
+        if((exe==L"msedge.exe"||exe==L"chrome.exe")&&!isAgentGroupBrowserWindow(w))return {};
+    }
+    return std::wstring(fam);
 }
 bool same(HWND h){return h&&h==GetForegroundWindow()&&allowed(h);}
 bool modifiersFree(){
@@ -80,11 +87,67 @@ Automation make(){
 }
 Filter prop(const Automation& a,PROPERTYID id,int v){
     VARIANT x{};x.vt=VT_I4;x.lVal=v;
-    Filter c;a->CreatePropertyCondition(id,x,&c);return c;
+    Filter c;
+    auto hr=a->CreatePropertyCondition(id,x,&c);
+    return SUCCEEDED(hr)?c:Filter{};
 }
 Filter role(const Automation& a,const wchar_t* r){
     VARIANT x{};x.vt=VT_BSTR;x.bstrVal=SysAllocString(r);
-    Filter c;a->CreatePropertyCondition(UIA_AriaRolePropertyId,x,&c);VariantClear(&x);return c;
+    if(!x.bstrVal)return {};
+    Filter c;
+    auto hr=a->CreatePropertyCondition(UIA_AriaRolePropertyId,x,&c);
+    VariantClear(&x);
+    return SUCCEEDED(hr)?c:Filter{};
+}
+Filter strProp(const Automation& a,PROPERTYID id,const wchar_t* s){
+    VARIANT x{};x.vt=VT_BSTR;x.bstrVal=SysAllocString(s);
+    if(!x.bstrVal)return {};
+    Filter c;
+    auto hr=a->CreatePropertyCondition(id,x,&c);
+    VariantClear(&x);
+    return SUCCEEDED(hr)?c:Filter{};
+}
+bool isAgentGroupBrowserWindow(HWND w){
+    auto a=make();if(!a)return false;
+    Node root;if(FAILED(a->ElementFromHandle(w,&root))||!root)return false;
+    // Strict fail-closed: any condition creation error or UIA query failure rejects immediately.
+    auto tabCond=prop(a,UIA_ControlTypePropertyId,UIA_TabControlTypeId);
+    auto editCond=prop(a,UIA_ControlTypePropertyId,UIA_EditControlTypeId);
+    auto docCond=prop(a,UIA_ControlTypePropertyId,UIA_DocumentControlTypeId);
+    auto addrEn=strProp(a,UIA_NamePropertyId,L"Address and search bar");
+    auto addrZh=strProp(a,UIA_NamePropertyId,L"地址和搜索栏");
+    auto addrZh2=strProp(a,UIA_NamePropertyId,L"地址栏");
+    auto markerCond=strProp(a,UIA_NamePropertyId,L"Agent QQ 群工作台");
+    if(!tabCond||!editCond||!docCond||!addrEn||!addrZh||!addrZh2||!markerCond)return false;
+    Filter addrName1,addrName,addrCond;
+    if(FAILED(a->CreateOrCondition(addrEn.Get(),addrZh.Get(),&addrName1))||!addrName1)return false;
+    if(FAILED(a->CreateOrCondition(addrName1.Get(),addrZh2.Get(),&addrName))||!addrName)return false;
+    if(FAILED(a->CreateAndCondition(editCond.Get(),addrName.Get(),&addrCond))||!addrCond)return false;
+
+    // 1. Any TabControl means a normal tabbed browser window -> reject.
+    Node tabHit;
+    if(FAILED(root->FindFirst(TreeScope_Descendants,tabCond.Get(),&tabHit)))return false;
+    if(tabHit)return false;
+    // 2. Edge --app= retains an empty-rect address bar (even with IsOffscreen=False);
+    //    only a non-empty BoundingRectangle counts as real browser chrome.
+    ComPtr<IUIAutomationElementArray> addrHits;
+    auto findAddrHr=root->FindAll(TreeScope_Descendants,addrCond.Get(),&addrHits);
+    int len=0;
+    auto lenHr=(SUCCEEDED(findAddrHr)&&addrHits)?addrHits->get_Length(&len):E_FAIL;
+    if(!addrArrayValid(SUCCEEDED(findAddrHr)&&SUCCEEDED(lenHr),addrHits!=nullptr,len))return false;
+    for(int i=0;i<len;++i){
+        Node hit;
+        if(FAILED(addrHits->GetElement(i,&hit))||!hit)return false;
+        RECT b{};
+        if(FAILED(hit->get_CurrentBoundingRectangle(&b)))return false;
+        if(nonEmptyRect(b.left,b.top,b.right,b.bottom))return false;
+    }
+    // 3. Require the workspace marker inside the Document subtree (faster & stricter).
+    Node docNode;
+    if(FAILED(root->FindFirst(TreeScope_Descendants,docCond.Get(),&docNode))||!docNode)return false;
+    Node markerHit;
+    if(FAILED(docNode->FindFirst(TreeScope_Descendants,markerCond.Get(),&markerHit)))return false;
+    return verifiedBrowserApp(false,markerHit!=nullptr);
 }
 std::wstring meta(const Node& n,PROPERTYID p,bool cache){
     VARIANT value{};std::wstring out;
@@ -231,11 +294,16 @@ bool pickerFocused(HWND w,const Automation& a){
 }
 std::wstring navigate(HWND w,Host app,Gesture g){
     picker.clear();
-    if(app==Host::Other)return L"项目切换仅支持 Codex 和 Antigravity";
+    if(app==Host::Other)return L"项目切换仅支持 Codex、Antigravity 和 Agent QQ 群";
     auto b=bindingFor(bindings(app),g);
     const std::wstring fail=L"未触发，请松开键盘修饰键并保持原窗口";
+    if(g==Gesture::NewProjectChat&&app==Host::AgentGroup){
+        auto nb=newProjectChatShortcut(app);
+        if(!shortcut(w,nb))return fail;
+        return L"新建群聊 · "+shortcutText(nb);
+    }
     if(g==Gesture::NewProjectChat&&app==Host::Codex){
-        if(!shortcut(w,{'N',kCtrl}))return fail;
+        if(!shortcut(w,newProjectChatShortcut(app)))return fail;
         Sleep(360);
         if(!same(w))return L"已切换窗口，停止选择项目";
     }

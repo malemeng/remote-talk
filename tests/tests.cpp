@@ -64,8 +64,38 @@ static void navigation(){
         auto family=appFamily(name);
         assert(!family.empty()&&projectHost(family)==Host::Other);
     }
-    auto c=defaults(Host::Codex);auto a=defaults(Host::Antigravity);
-    assert(validBindings(c)&&validBindings(a)&&!validBindings(defaults(Host::Other)));
+    auto c=defaults(Host::Codex);auto a=defaults(Host::Antigravity);auto g=defaults(Host::AgentGroup);
+    assert(validBindings(c)&&validBindings(a)&&validBindings(g)&&!validBindings(defaults(Host::Other)));
+    assert(appFamilyForWindow(L"c:\\program files\\microsoft\\edge\\application\\msedge.exe",L"Agent QQ 群 · 跨 Harness 协作")==L"agent-group");
+    assert(appFamilyForWindow(L"c:\\program files\\google\\chrome\\application\\chrome.exe",L"Agent QQ 群 · 办公群")==L"agent-group");
+    assert(appFamilyForWindow(L"c:\\tools\\agentqqgroup.exe",L"")==L"agent-group");
+    // Strict prefix + fail-closed browser verification: reject lookalike/loose titles.
+    assert(appFamilyForWindow(L"c:\\program files\\google\\chrome\\application\\chrome.exe",L"Agent QQ 群").empty());
+    assert(appFamilyForWindow(L"c:\\program files\\microsoft\\edge\\application\\msedge.exe",L"冒牌 Agent QQ 群 · 跨 Harness 协作").empty());
+    assert(appFamilyForWindow(L"c:\\program files\\microsoft\\edge\\application\\msedge.exe",L"GitHub - malemeng").empty());
+    assert(appFamilyForWindow(L"c:\\program files\\google\\chrome\\application\\chrome.exe",L"").empty());
+    assert(appFamilyForWindow(L"c:\\windows\\notepad.exe",L"Agent QQ 群 · fake.txt").empty());
+    assert(!nonEmptyRect(0,0,0,0));
+    assert(!nonEmptyRect(10,20,10,40));
+    assert(!nonEmptyRect(10,20,100,20));
+    assert(nonEmptyRect(10,20,100,45));
+    assert(addrArrayValid(true,true,0));
+    assert(addrArrayValid(true,true,2));
+    assert(!addrArrayValid(true,false,0));
+    assert(!addrArrayValid(false,true,1));
+    assert(!addrArrayValid(true,true,-1));
+    assert(verifiedBrowserApp(nonEmptyRect(0,0,0,0),true));
+    assert(!verifiedBrowserApp(nonEmptyRect(10,20,100,45),true));
+    assert(!verifiedBrowserApp(nonEmptyRect(0,0,0,0),false));
+    assert(verifiedBrowserApp(false,true));
+    assert(!verifiedBrowserApp(true,true));
+    assert(!verifiedBrowserApp(false,false));
+    assert(!verifiedBrowserApp(true,false));
+    assert(projectHost(L"agent-group")==Host::AgentGroup);
+    assert(shortcutText(g[0])==L"Ctrl+Alt+Shift+O");
+    assert(shortcutText(g[1])==L"Ctrl+Alt+["&&shortcutText(g[2])==L"Ctrl+Alt+]");
+    assert(shortcutText(newProjectChatShortcut(Host::Codex))==L"Ctrl+N");
+    assert(shortcutText(newProjectChatShortcut(Host::AgentGroup))==L"Ctrl+Alt+N");
     assert(shortcutText(c[0])==L"Ctrl+Alt+Shift+O");
     assert(shortcutText(c[1])==L"Ctrl+Alt+["&&shortcutText(c[2])==L"Ctrl+Alt+]");
     assert(shortcutText(a[0])==L"Ctrl+Shift+K");
@@ -78,8 +108,25 @@ static void navigation(){
     HWND host=CreateWindowW(L"STATIC",L"",WS_POPUP,0,0,460,350,0,0,GetModuleHandleW(nullptr),nullptr);
     assert(host);
     NavDialog dlg;dlg.window=host;dlg.create();
-    for(auto b:{c,a}){dlg.fill(b);assert(dlg.read()==b);}
+    assert(SendMessageW(dlg.which,CB_GETCOUNT,0,0)==3);
+    for(auto b:{c,a,g}){dlg.fill(b);assert(dlg.read()==b);}
     DestroyWindow(host);DeleteObject(dlg.font);
+    // Test AgentGroup shortcuts.ini persistence in an isolated temp dir + real disk reload.
+    {
+        wchar_t tmpRoot[MAX_PATH]{};
+        assert(GetTempPathW(MAX_PATH,tmpRoot)>0);
+        std::wstring testDir=std::wstring(tmpRoot)+L"rt-nav-test-"+std::to_wstring(GetCurrentProcessId());
+        setNavigationConfigDirForTest(testDir.c_str());
+        assert(bindings(Host::AgentGroup)==g);
+        Bindings custom{{{'P',kCtrl|kAlt|kShift},{VK_UP,kCtrl|kAlt},{VK_DOWN,kCtrl|kAlt}}};
+        assert(saveBindings(Host::AgentGroup,custom));
+        clearNavigationCacheForTest();
+        assert(bindings(Host::AgentGroup)==custom);
+        assert(bindings(Host::Codex)==c&&bindings(Host::Antigravity)==a);
+        setNavigationConfigDirForTest(nullptr);
+        DeleteFileW((testDir+L"\\shortcuts.ini").c_str());
+        RemoveDirectoryW(testDir.c_str());
+    }
     auto x=reinterpret_cast<HWND>(INT_PTR(1)),y=reinterpret_cast<HWND>(INT_PTR(2));
     PickerSession pick;
     assert(!pick.active(x,120));pick.arm(x,400);assert(pick.active(x,401));

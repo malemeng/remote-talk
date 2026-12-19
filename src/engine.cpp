@@ -184,7 +184,7 @@ void Engine::work(){
                 if(!s.nav||s.testing||!s.ready||!valid()){keys.clear();resetNavigation();}
                 else if(auto g=keys.elapsed(fg,GetTickCount64());g!=Gesture::None){
                     if(allowed(fg))message(handleGesture(fg,g));
-                    else message(L"主页已收到 · 切到 Codex 或 Antigravity 再试");
+                    else message(L"主页已收到 · 切到 Codex、Antigravity 或 Agent QQ 群再试");
                 }
             }
             continue;

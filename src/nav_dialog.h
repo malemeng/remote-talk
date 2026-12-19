@@ -36,7 +36,7 @@ struct NavDialog{
         font=CreateFontW(-px(14),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
         add(L"STATIC",L"前台应用",0,20,24,126,28);
         which=add(WC_COMBOBOXW,L"",WS_TABSTOP|CBS_DROPDOWNLIST,181,20,242,140,10);
-        for(auto s:{L"Codex",L"Antigravity"})SendMessageW(which,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(s));
+        for(auto s:{L"Codex",L"Antigravity",L"Agent QQ 群"})SendMessageW(which,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(s));
         SendMessageW(which,CB_SETCURSEL,0,0);
         const wchar_t* labels[]={L"主页 · 项目列表",L"YouTube · 上一对话",L"Netflix · 下一对话"};
         for(int i=0;i<3;++i){
@@ -60,7 +60,8 @@ struct NavDialog{
         if(d&&m==WM_COMMAND){
             int id=LOWORD(wp);
             if(id==10&&HIWORD(wp)==CBN_SELCHANGE){
-                d->host=SendMessageW(d->which,CB_GETCURSEL,0,0)==1?Host::Antigravity:Host::Codex;
+                auto sel=SendMessageW(d->which,CB_GETCURSEL,0,0);
+                d->host=sel==1?Host::Antigravity:sel==2?Host::AgentGroup:Host::Codex;
                 d->fill(bindings(d->host));return 0;
             }
             if(id==32){d->fill(defaults(d->host));return 0;}

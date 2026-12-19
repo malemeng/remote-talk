@@ -5,9 +5,27 @@
 namespace rt {
 namespace {
 std::mutex guard;
-std::array<std::optional<Bindings>,2> cached;
-const wchar_t* section(Host h){return h==Host::Codex?L"Codex":L"Antigravity";}
+std::array<std::optional<Bindings>,3> cached;
+#ifdef RT_TEST
+std::wstring testConfigDir;
+#endif
+const wchar_t* section(Host h){
+    if(h==Host::Codex)return L"Codex";
+    if(h==Host::Antigravity)return L"Antigravity";
+    return L"AgentGroup";
+}
+size_t slot(Host h){
+    if(h==Host::Codex)return 0;
+    if(h==Host::Antigravity)return 1;
+    return 2;
+}
 std::wstring config(bool write){
+#ifdef RT_TEST
+    if(!testConfigDir.empty()){
+        if(write&&!CreateDirectoryW(testConfigDir.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)return {};
+        return testConfigDir+L"\\shortcuts.ini";
+    }
+#endif
     PWSTR dir=nullptr;
     if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_DEFAULT,nullptr,&dir)))return {};
     std::wstring folder=std::wstring(dir)+L"\\RemoteTalk";CoTaskMemFree(dir);
@@ -18,7 +36,7 @@ std::wstring config(bool write){
 Bindings bindings(Host app){
     if(app==Host::Other)return {};
     std::scoped_lock lock(guard);
-    auto& cache=cached[app==Host::Codex?0:1];
+    auto& cache=cached[slot(app)];
     if(cache)return *cache;
     auto result=defaults(app);
     auto path=config(false);
@@ -37,7 +55,18 @@ bool saveBindings(Host app,const Bindings& keys){
     wchar_t line[120]{};
     swprintf_s(line,L"%u,%u,%u,%u,%u,%u",keys[0].key,keys[0].mods,keys[1].key,keys[1].mods,keys[2].key,keys[2].mods);
     if(!WritePrivateProfileStringW(section(app),L"Bindings",line,path.c_str()))return false;
-    cached[app==Host::Codex?0:1]=keys;
+    cached[slot(app)]=keys;
     return true;
 }
+#ifdef RT_TEST
+void setNavigationConfigDirForTest(const wchar_t* dir){
+    std::scoped_lock lock(guard);
+    testConfigDir=(dir&&*dir)?dir:L"";
+    cached={};
+}
+void clearNavigationCacheForTest(){
+    std::scoped_lock lock(guard);
+    cached={};
+}
+#endif
 }

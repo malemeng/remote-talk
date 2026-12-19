@@ -4,10 +4,11 @@
 #include <string_view>
 
 namespace rt {
-enum class Host {Other, Codex, Antigravity};
+enum class Host {Other, Codex, Antigravity, AgentGroup};
 inline Host projectHost(std::wstring_view name) {
     if(name==L"codex")return Host::Codex;
     if(name==L"antigravity")return Host::Antigravity;
+    if(name==L"agent-group")return Host::AgentGroup;
     return Host::Other;
 }
 inline std::wstring_view appFamily(std::wstring_view lowerPath) {
@@ -17,6 +18,22 @@ inline std::wstring_view appFamily(std::wstring_view lowerPath) {
     if(exe==L"qoder.exe")return L"qoder";
     if(exe==L"deepseek harness.exe"||exe==L"deepseek-harness.exe")return L"deepseek";
     return {};
+}
+inline std::wstring_view appFamilyForWindow(std::wstring_view lowerPath, std::wstring_view title) {
+    if(auto f=appFamily(lowerPath);!f.empty())return f;
+    auto exe=lowerPath.substr(lowerPath.find_last_of(L"\\/")+1);
+    if(exe==L"agentqqgroup.exe")return L"agent-group";
+    if((exe==L"msedge.exe"||exe==L"chrome.exe")&&title.starts_with(L"Agent QQ 群 · "))return L"agent-group";
+    return {};
+}
+inline constexpr bool nonEmptyRect(long left, long top, long right, long bottom) {
+    return right > left && bottom > top;
+}
+inline constexpr bool addrArrayValid(bool succeeded, bool nonNull, int length) {
+    return succeeded && nonNull && length >= 0;
+}
+inline constexpr bool verifiedBrowserApp(bool hasBrowserChrome, bool hasWorkspaceMarker) {
+    return !hasBrowserChrome && hasWorkspaceMarker;
 }
 inline bool navigationAction(Gesture g){
     return g==Gesture::Projects||g==Gesture::NewProjectChat||g==Gesture::Older||g==Gesture::Newer;
@@ -30,8 +47,13 @@ struct Binding {
 inline constexpr unsigned kShift=1,kCtrl=2,kAlt=4;
 using Bindings=std::array<Binding,3>;
 inline constexpr Bindings defaults(Host app){
-    if(app==Host::Codex)return {{{'O',kCtrl|kAlt|kShift},{VK_OEM_4,kCtrl|kAlt},{VK_OEM_6,kCtrl|kAlt}}};
+    if(app==Host::Codex||app==Host::AgentGroup)return {{{'O',kCtrl|kAlt|kShift},{VK_OEM_4,kCtrl|kAlt},{VK_OEM_6,kCtrl|kAlt}}};
     if(app==Host::Antigravity)return {{{'K',kCtrl|kShift},{VK_UP,kAlt},{VK_DOWN,kAlt}}};
+    return {};
+}
+inline constexpr Binding newProjectChatShortcut(Host app){
+    if(app==Host::Codex)return {'N',kCtrl};
+    if(app==Host::AgentGroup)return {'N',kCtrl|kAlt};
     return {};
 }
 inline bool usable(Binding b){
@@ -200,4 +222,8 @@ inline bool inProjectList(PopupHint h){
 Bindings bindings(Host app);
 bool saveBindings(Host app,const Bindings& keys);
 void resetNavigation();
+#ifdef RT_TEST
+void setNavigationConfigDirForTest(const wchar_t* dir);
+void clearNavigationCacheForTest();
+#endif
 }
