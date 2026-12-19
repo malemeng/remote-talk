@@ -1,0 +1,27 @@
+#include <windows.h>
+1 ICON "remote.ico"
+1 VERSIONINFO
+ FILEVERSION 0,3,1,0
+ PRODUCTVERSION 0,3,1,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "FileDescription", "Remote Talk - Coding Remote"
+   VALUE "FileVersion", "0.3.1"
+   VALUE "InternalName", "RemoteTalk"
+   VALUE "OriginalFilename", "RemoteTalk.exe"
+   VALUE "ProductName", "Remote Talk"
+   VALUE "ProductVersion", "0.3.1"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END

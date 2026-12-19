@@ -1,0 +1,31 @@
+# Local build, test and release outputs
+/build/
+/dist/
+/vendor/
+/.tmp/
+/.vs/
+/artifacts/
+/logs/
+*.obj
+*.pdb
+*.user
+*.exe
+*.dll
+*.zip
+
+# Private local runtime material
+*.dpapi
+*.dpapi.*
+*.ini
+.env
+.env.*
+*.secret
+*.pfx
+*.key
+*.pem
+*.log
+*.wav
+*.pcm
+*.pcap
+*.pcapng
+*.etl
