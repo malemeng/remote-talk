@@ -14,13 +14,19 @@ namespace rt {
 namespace {
 constexpr UINT trayMsg=WM_APP+21;
 const wchar_t* className=L"RemoteTalk.Desktop.v1";
-bool competing(){
+enum class HubCheck { Clear, Running, SnapshotFailed };
+HubCheck checkHub(){
     HANDLE h=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
-    if(h==INVALID_HANDLE_VALUE)return true;
+    if(h==INVALID_HANDLE_VALUE)return HubCheck::SnapshotFailed;
     PROCESSENTRY32W p{};p.dwSize=sizeof(p);
     bool found=false;
     if(Process32FirstW(h,&p))do{if(!_wcsicmp(p.szExeFile,L"10RemoteHub.exe")){found=true;break;}}while(Process32NextW(h,&p));
-    CloseHandle(h);return found;
+    CloseHandle(h);return found?HubCheck::Running:HubCheck::Clear;
+}
+const wchar_t* hubReason(HubCheck c){
+    return c==HubCheck::Running?L"检测到 10RemoteHub.exe 正在运行，请先从托盘退出"
+        :c==HubCheck::SnapshotFailed?L"进程快照失败，已保守暂停检测"
+        :nullptr;
 }
 void copyResult(const std::wstring& s,HWND w){
     if(s.empty())return;
@@ -45,6 +51,31 @@ struct App{
     int panel=0;
     bool pin=false,preview=false,trayReady=false;
     std::wstring lastHint;
+    bool micRegistered=false;
+    Binding currentMic{};
+    void unregisterMic(){
+        if(micRegistered)UnregisterHotKey(hwnd,9);
+        micRegistered=false;
+    }
+    void registerMic(){
+        currentMic=micBinding();
+        auto attempt=[&](){
+            if(!usableMicKey(currentMic)||currentMic==newProjectChatShortcut(Host::AgentGroup))return false;
+            for(auto h:{Host::Codex,Host::Antigravity,Host::AgentGroup})
+                for(auto key:bindings(h))if(key==currentMic)return false;
+            return RegisterHotKey(hwnd,9,micModifiers(currentMic),currentMic.key)!=0;
+        };
+        micRegistered=attempt();
+        bool fallback=false;
+        if(!micRegistered&&currentMic!=Binding{VK_F13,0}){
+            currentMic={VK_F13,0};
+            fallback=micRegistered=attempt();
+        }
+        std::scoped_lock guard(engine.mu);
+        engine.state.micBinding=micRegistered?
+            (fallback?L"原键占用 · 改用 ":L"本机麦 · ")+shortcutText(currentMic):L"语音键占用 · 请改绑";
+        engine.changed();
+    }
     UINT taskbar=RegisterWindowMessageW(L"TaskbarCreated");
     int px(int n)const{return MulDiv(n,scale,96);}
     void installTray(){
@@ -55,22 +86,24 @@ struct App{
     }
     void refresh(){
         auto s=engine.snapshot();
-        int i=!s.ready||s.paused?0:s.phase==Phase::Idle?1:2;
+        int i=s.localMic?2:!s.ready||s.paused?0:s.phase==Phase::Idle?1:2;
         if(iconState!=i&&trayReady){
             iconState=i;tray.hIcon=icons[i];
             std::wstring text=L"Remote Talk · "+(i==0?s.link:i==1?std::wstring(modeLabel(s.mode)):s.note);
             wcsncpy_s(tray.szTip,text.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&tray);
         }
-        if(!IsWindowVisible(hwnd)&&trayReady&&s.note!=lastHint&&!s.testing&&s.phase==Phase::Idle&&
-           (s.note.find(L"输入框")!=std::wstring::npos||s.note.find(L"失败")!=std::wstring::npos||
-            s.note.find(L"请先")!=std::wstring::npos||s.note.find(L"HTTP")!=std::wstring::npos||
-            s.note.find(L"焦点已变")!=std::wstring::npos||s.note.find(L"未打开")!=std::wstring::npos)){
+        const auto& hint=s.micNote.empty()?s.note:s.micNote;
+        if(!IsWindowVisible(hwnd)&&trayReady&&hint!=lastHint&&!s.testing&&s.phase==Phase::Idle&&
+           (hint.find(L"输入框")!=std::wstring::npos||hint.find(L"失败")!=std::wstring::npos||
+            hint.find(L"请先")!=std::wstring::npos||hint.find(L"HTTP")!=std::wstring::npos||
+            hint.find(L"焦点已变")!=std::wstring::npos||hint.find(L"未打开")!=std::wstring::npos||
+            hint.find(L"麦克风")!=std::wstring::npos||hint.find(L"收音太短")!=std::wstring::npos)){
             NOTIFYICONDATAW tip=tray;tip.uFlags=NIF_INFO;
-            wcscpy_s(tip.szInfoTitle,L"Remote Talk");wcsncpy_s(tip.szInfo,s.note.c_str(),_TRUNCATE);
+            wcscpy_s(tip.szInfoTitle,L"Remote Talk");wcsncpy_s(tip.szInfo,hint.c_str(),_TRUNCATE);
             tip.dwInfoFlags=NIIF_INFO|NIIF_NOSOUND;
             Shell_NotifyIconW(NIM_MODIFY,&tip);
         }
-        lastHint=s.note;
+        lastHint=hint;
         if(IsWindowVisible(hwnd)&&!IsIconic(hwnd))InvalidateRect(hwnd,nullptr,FALSE);
     }
     void show(){ShowWindow(hwnd,SW_RESTORE);SetForegroundWindow(hwnd);refresh();}
@@ -79,9 +112,10 @@ struct App{
         if(engine.snapshot().testing){engine.finishTest();refresh();return;}
         bool pausing=false;
         {std::scoped_lock guard(engine.mu);pausing=engine.state.paused=!engine.state.paused;
-         if(!pausing)engine.state.tested=false;}
+         if(!pausing){engine.state.micNote.clear();engine.state.tested=false;engine.state.abortReason.clear();engine.state.testDiagnostic.clear();}}
         if(pausing)engine.stopLink();
-        engine.updateLink(competing());refresh();
+        auto hub=checkHub();
+        engine.updateLink(hub!=HubCheck::Clear,hubReason(hub));refresh();
     }
     void menu(POINT p,bool modes){
         auto s=engine.snapshot();
@@ -151,13 +185,22 @@ struct App{
         if(s.testing&&i!=7&&i!=10)return;
         if(i==10){
             if(s.testing){engine.finishTest();refresh();return;}
-            if(competing()){MessageBoxW(hwnd,L"请先右键托盘中的 10RemoteHub 图标，选择退出。",L"遥控器被其他程序占用",MB_ICONINFORMATION);return;}
+            auto hub=checkHub();
+            if(hub==HubCheck::Running){MessageBoxW(hwnd,L"请先右键托盘中的 10RemoteHub 图标，选择退出。",L"遥控器被其他程序占用",MB_ICONINFORMATION);return;}
+            if(hub==HubCheck::SnapshotFailed){MessageBoxW(hwnd,L"无法读取系统进程列表，已保守阻止检测，请稍后重试。",L"检测前环境检查失败",MB_ICONWARNING);return;}
             if(s.phase!=Phase::Idle)return;
             if(MessageBoxW(hwnd,L"现在开始检测这只谷歌遥控器？\n\n最多 90 秒。下排的主页、YouTube 和 Netflix 也可以试按。只在内存中处理按键与音频，不上传、不保存，不触发快捷键。结束后暂停。",L"安全检测",MB_OKCANCEL|MB_ICONINFORMATION)!=IDOK)return;
-            engine.updateLink(competing());
+            hub=checkHub();
+            engine.updateLink(hub!=HubCheck::Clear,hubReason(hub));
+            if(hub!=HubCheck::Clear){
+                MessageBoxW(hwnd,hubReason(hub),hub==HubCheck::Running?L"遥控器被其他程序占用":L"检测前环境检查失败",MB_ICONWARNING);
+                refresh();return;
+            }
             if(engine.beginTest()){
                 if(SetTimer(hwnd,2,300,nullptr))engine.updateLink(false);
-                else engine.finishTest();
+                else engine.finishTest(L"检测定时器启动失败");
+            }else{
+                MessageBoxW(hwnd,L"当前无法开始安全检测，请先等待语音结束或确认空闲。",L"安全检测",MB_ICONINFORMATION);
             }
             refresh();return;
         }
@@ -168,8 +211,10 @@ struct App{
             return;
         }
         if(i==12&&s.phase==Phase::Idle){
+            unregisterMic();
             NavDialog d;
             if(d.open(hwnd))engine.message(L"已保存本机组合键，切换应用时自动匹配");
+            if(IsWindow(hwnd))registerMic();
             refresh();return;
         }
         if(i>=3&&i<=5&&s.phase!=Phase::Idle)return;
@@ -200,22 +245,32 @@ struct App{
                 COLORREF bg=RGB(242,245,247);DwmSetWindowAttribute(hwnd,35,&bg,sizeof(bg));
                 installTray();
                 pin=RegisterHotKey(hwnd,8,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F8)!=0;
+                if(!preview)restoreVoice(KeyStore{},engine.state,engine.cloud);
+                registerMic();
                 engine.start(hwnd);
                 {std::scoped_lock guard(engine.mu);engine.state.paused=preview;}
-                engine.updateLink(competing());
+                auto hub=checkHub();
+                engine.updateLink(hub!=HubCheck::Clear,hubReason(hub));
                 SetTimer(hwnd,1,2800,nullptr);return 0;
             }
             case WM_TIMER:{
-                if(wp==1)engine.updateLink(competing());
+                if(wp==1){
+                    auto hub=checkHub();
+                    engine.updateLink(hub!=HubCheck::Clear,hubReason(hub));
+                }
                 if(wp==2){
                     auto s=engine.snapshot();
-                    if(!s.testing||GetTickCount64()-s.testStart>=85500||((s.seen&126)==126&&s.spoke)){
+                    if(!s.testing||GetTickCount64()-s.testStart>=85500||(testPassed(s)&&s.spoke)){
                         KillTimer(hwnd,2);engine.finishTest();
                     }
                 }
                 refresh();return 0;
             }
-            case WM_HOTKEY:if(wp==8)engine.push({Type::Info},true);return 0;
+            case WM_HOTKEY:
+                if(wp==8)engine.push({Type::Info},true);
+                else if(wp==9&&micRegistered&&IsWindowEnabled(hwnd)&&HIWORD(lp)==currentMic.key)
+                    engine.localHotkey(GetForegroundWindow());
+                return 0;
             case WM_DPICHANGED:{scale=HIWORD(wp);auto b=reinterpret_cast<RECT*>(lp);resize(b->left,b->top);return 0;}
             case WM_MOUSEMOVE:{
                 int next=hit(lp);if(hover!=next){hover=next;InvalidateRect(hwnd,nullptr,FALSE);}
@@ -248,6 +303,7 @@ struct App{
             case WM_CLOSE:hide();return 0;
             case WM_QUERYENDSESSION:engine.stopLink();return TRUE;
             case WM_DESTROY:
+                unregisterMic();
                 KillTimer(hwnd,1);KillTimer(hwnd,2);if(pin)UnregisterHotKey(hwnd,8);
                 if(trayReady)Shell_NotifyIconW(NIM_DELETE,&tray);
                 engine.quitting=true;engine.link.stop();engine.cv.notify_all();
@@ -295,13 +351,23 @@ int run(HINSTANCE h,const std::wstring& arg){
 }
 }
 }
-int WINAPI wWinMain(HINSTANCE h,HINSTANCE,LPWSTR cmd,int){
+int WINAPI wWinMain(HINSTANCE h,HINSTANCE,LPWSTR,int){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Gdiplus::GdiplusStartupInput info;ULONG_PTR cookie=0;
     if(Gdiplus::GdiplusStartup(&cookie,&info,nullptr)!=Gdiplus::Ok)return 2;
     const auto apartment=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     int code=0;
-    try{code=rt::run(h,cmd);}catch(...){code=3;}
+    try{
+        // PowerShell may append whitespace. Never let an option typo start a live session.
+        int argc=0;
+        auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
+        if(argv){
+            const std::wstring option=argc==2?argv[1]:L"";
+            LocalFree(argv);
+            if(argc==1||(argc==2&&(option==L"--render"||option==L"--paused")))
+                code=rt::run(h,option);
+        }
+    }catch(...){code=3;}
     if(SUCCEEDED(apartment))CoUninitialize();
     Gdiplus::GdiplusShutdown(cookie);return code;
 }

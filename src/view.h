@@ -73,6 +73,8 @@ void render(Graphics& g,const State& s,int panel,int hover,bool pinOk){
         s.phase==Phase::Starting?L"正在定位输入框":s.phase==Phase::Recognizing?L"正在转写":
         s.phase==Phase::Finishing?L"正在结束听写":s.phase==Phase::Listening?L"正在收音":L"按住麦克风键说话";
     std::wstring title=primary;
+    if(s.localMic)title=s.phase==Phase::Listening?L"本机麦录音中 · 再按一次停止":
+        s.phase==Phase::Recognizing?L"本机麦 · 转写中":L"正在打开本机麦";
     if(s.testing){
         if(!s.ready)title=L"等待遥控器连接";
         else if((s.seen&126)==126&&!s.spoke)title=s.frames?L"请松开语音键":L"按住麦克风键说“测试”";
@@ -80,7 +82,7 @@ void render(Graphics& g,const State& s,int panel,int hover,bool pinOk){
             title=L"输入已确认";
             for(int i=1;i<=6;i++)if(!(s.seen&(1u<<i))){title=L"短按一次「"+std::wstring(keyLabel(Key(i)))+L"」";break;}
         }
-    }else if(s.tested&&s.paused)title=(s.frames&&(s.seen&126)==126)?L"收音和按键检测完成":L"检测结束 · 已暂停";
+    }else if(s.tested&&s.paused)title=!s.abortReason.empty()?L"检测已中断 · 已暂停":testPassed(s)?L"收音和按键检测完成":L"检测结束 · 已暂停";
     d.text(title,34,90,396,39,20,white,true,true);
     for(int i=0;i<45;++i){
         float x=56+8.f*i;
@@ -91,10 +93,17 @@ void render(Graphics& g,const State& s,int panel,int hover,bool pinOk){
     }
     std::wstring note=s.paused?L"首次使用可点「安全检测」，或点「恢复」启用":s.other?L"请在系统托盘右键 10RemoteHub，选择退出":!s.ready?s.link:s.note;
     if(good&&s.phase==Phase::Idle&&note==L"按住麦克风键说话")note=s.link;
+    if(s.localMic)note=s.note;
+    else if(!s.micNote.empty()&&!active&&!s.paused&&!s.other)note=s.micNote;
     if(active&&s.phase==Phase::Listening)note+=L"   "+std::to_wstring((GetTickCount64()-s.at)/1000)+L" s";
     if(s.testing||(s.tested&&s.paused)){
-        note=L"音频 "+std::to_wstring(s.frames)+L" 帧     峰值 "+std::to_wstring(s.peak)+L"     按键 "+std::to_wstring(std::popcount(s.seen&126u))+L" / 6";
-        if(s.testing)note+=L"     "+std::to_wstring(std::max(0,86-int((GetTickCount64()-s.testStart)/1000)))+L" s";
+        if(!s.testing&&!s.abortReason.empty()){
+            note=s.abortReason;
+        }else{
+            note=L"音频 "+std::to_wstring(s.frames)+L" 帧     峰值 "+std::to_wstring(s.peak)+L"     按键 "+std::to_wstring(std::popcount(s.seen&126u))+L" / 6";
+            if(s.testing)note+=L"     "+std::to_wstring(std::max(0,86-int((GetTickCount64()-s.testStart)/1000)))+L" s";
+            else if(!s.testDiagnostic.empty())note+=L"\n"+s.testDiagnostic;
+        }
     }
     d.text(note,32,180,400,43,13,0xc1d8e2,false,true,true);
     d.box(22,246,420,41,12,0xe2e9ed);
@@ -120,7 +129,7 @@ void render(Graphics& g,const State& s,int panel,int hover,bool pinOk){
             d.box(x,443,117,35,8,held?0x93e3d3:ok?0xd4f3e8:surface);
             d.text(keyLabel(Key(i)),x,443,117,35,13,ok?brand:slate,true,true);
         }
-        d.text(L"下排三键可选 · 不发快捷键，不存录音，不上传",40,485,380,26,12,slate,false,true);
+        d.text(s.testDiagnostic.empty()?L"下排三键可选 · 不发快捷键，不存录音，不上传":s.testDiagnostic,40,485,380,26,12,s.testDiagnostic.empty()?slate:0xb54c31,false,true);
     }else if(panel==0){
         d.text(L"识别方式",40,314,130,26,14,navy,true);
         d.box(198,313,226,32,8,hover==3?0xd2f2e9:0xecf5f3);
@@ -129,7 +138,10 @@ void render(Graphics& g,const State& s,int panel,int hover,bool pinOk){
         auto detail=s.mode==Mode::Codex?L"Ctrl + M  ·  松开停止，长按 OK 才发送":
             s.mode==Mode::CableOnly?L"只传送声音，语音软件由你手动开启":
             s.mode==Mode::MiMo?L"按住收音，松开后上传至所选 MiMo 服务":L"由 Windows 在本机转成文字，不上传录音";
-        d.text(detail,40,347,380,24,12,slate);
+        std::wstring detailText=detail;
+        if(micMode(s.mode)&&!s.micBinding.empty())
+            detailText=s.micBinding+(s.mode==Mode::MiMo?L" · 点按开关，结束上传 MiMo":L" · 点按开关，本机转写");
+        d.text(detailText,40,347,380,24,12,slate);
         separator(379);
         d.text(L"自动定位输入框",40,386,260,28,14,navy,true);
         d.switcher(394,s.autofocus);
@@ -161,7 +173,7 @@ void render(Graphics& g,const State& s,int panel,int hover,bool pinOk){
         d.box(40,465,384,40,11,hover==15?0x0b6056:brand);
         d.text(L"打开组件目录",40,465,384,40,13,white,true,true);
     }else if(panel==2){
-        d.text(L"Codex  /  Antigravity",40,312,248,31,15,navy,true);
+        d.text(s.micBinding.empty()?L"项目与语音快捷键":s.micBinding,40,312,260,31,13,navy,true);
         d.box(309,312,114,31,9,hover==12?0xd2f2e9:0xecf5f3);
         d.text(L"修改组合键",309,312,114,31,13,brand,true,true);
         separator(354);

@@ -16,7 +16,7 @@ if "%1"=="check" (
  exit /b 0
 )
 if "%1"=="test" (
- cl %OPT% /DRT_TEST /MP tests\tests.cpp src\speech.cpp src\cable.cpp src\controls.cpp src\navigation.cpp src\mimo.cpp src\key_store.cpp /Fe:build\test.exe /link /opt:ref /opt:icf %LIBS%
+ cl %OPT% /DRT_TEST /MP tests\tests.cpp src\speech.cpp src\mic_capture.cpp src\cable.cpp src\controls.cpp src\navigation.cpp src\mimo.cpp src\key_store.cpp /Fe:build\test.exe /link /opt:ref /opt:icf %LIBS%
  if errorlevel 1 exit /b 1
  build\test.exe
  if errorlevel 1 exit /b 1
@@ -27,7 +27,7 @@ if "%1"=="stage" set "OUT=build\stage"
 if not exist "%OUT%" mkdir "%OUT%"
 rc /nologo /i src /fo build\app.res src\app.rc
 if errorlevel 1 exit /b 1
-cl %OPT% /MP src\main.cpp src\engine.cpp src\link.cpp src\speech.cpp src\cable.cpp src\controls.cpp src\navigation.cpp src\mimo.cpp src\key_store.cpp build\app.res /Fe:%OUT%\RemoteTalk.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /opt:ref /opt:icf /DYNAMICBASE /NXCOMPAT %LIBS%
+cl %OPT% /MP src\main.cpp src\engine.cpp src\link.cpp src\speech.cpp src\mic_capture.cpp src\cable.cpp src\controls.cpp src\navigation.cpp src\mimo.cpp src\key_store.cpp build\app.res /Fe:%OUT%\RemoteTalk.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /opt:ref /opt:icf /DYNAMICBASE /NXCOMPAT %LIBS%
 if errorlevel 1 exit /b 1
 copy /y docs\10RemoteHub-LICENSE.txt %OUT%\NOTICE.txt >nul
 if errorlevel 1 exit /b 1

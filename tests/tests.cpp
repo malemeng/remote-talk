@@ -2,7 +2,10 @@
 #include <objbase.h>
 #include "speech.h"
 #include "cable.h"
+#include "mic_capture.h"
+#include "engine.h"
 #include "controls.h"
+#include "link.h"
 #include "nav_dialog.h"
 #include "keys.h"
 #include "mimo.h"
@@ -47,6 +50,25 @@ static void keyCases(){
     }
     assert(parseNotice("truncated").kind==Notice::Unavailable);
     assert(parseNotice("unbound").kind==Notice::Detached);
+    {
+        // Verify KeyDiagnostics tracks ignored handles / bad shapes / accepted strictly without altering filter semantics.
+        KeyDiagnostics kd{};
+        assert(parseNotice("report 1d 64",&kd).kind==Notice::None);
+        assert(kd.reports==1&&kd.ignoredHandle==1&&kd.lastHandle==0x1d&&kd.accepted==0);
+        assert(formatKeyDiag(kd).find(L"0x1d")!=std::wstring::npos);
+        assert(parseNotice("report 29 03ff",&kd).kind==Notice::None);
+        assert(kd.badShape==1&&kd.lastLen==2);
+        assert(parseNotice("report 29 000",&kd).kind==Notice::None);
+        assert(kd.badShape==2&&kd.lastLen==2); // odd hex length normalized to byte count
+        assert(parseNotice("report zz 03",&kd).kind==Notice::None);
+        assert(kd.badShape==3);
+        assert(parseNotice("truncated",&kd).kind==Notice::Unavailable&&kd.truncated==1);
+        assert(parseNotice("unbound",&kd).kind==Notice::Detached&&kd.detached==1);
+        assert(parseNotice("report 29 07",&kd).kind==Notice::Key&&kd.accepted==1&&kd.lastCode==7);
+        auto kdText=formatKeyDiag(kd);
+        assert(kdText.find(L"忽略句柄 0x29")==std::wstring::npos&&kdText.find(L"非0x29句柄 ×1")!=std::wstring::npos&&kdText.find(L"×3")!=std::wstring::npos);
+        assert(kdText.find(L"ETW截断")!=std::wstring::npos);
+    }
     KeyMux stream;unsigned clicks=0,cancel=0;
     for(auto text:{"report 29 0700000000000000","report 29 0300000000000000","report 29 0000000000000000"})
         stream.report(parseNotice(text),[&](Key k,bool down){if(!down){assert(k==Key::Up);++clicks;}},[&](Key k){assert(k==Key::Ok);++cancel;});
@@ -92,6 +114,34 @@ static void navigation(){
     assert(!verifiedBrowserApp(false,false));
     assert(!verifiedBrowserApp(true,false));
     assert(projectHost(L"agent-group")==Host::AgentGroup);
+    {
+        constexpr std::wstring_view hidP=L"HID\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&0118D1_PID&9450_REV&";
+        constexpr std::wstring_view bleP=L"BTHLEDEVICE\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&0118D1_PID&9450_REV&";
+        assert(parseRemoteMac(L"HID\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&0118D1_PID&9450_REV&0110_475451787331",hidP)==0x475451787331ULL);
+        assert(parseRemoteMac(L"BTHLEDEVICE\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&0118D1_PID&9450_REV&0205_475451787331",bleP)==0x475451787331ULL);
+        assert(parseRemoteMac(L"bthledevice\\{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&0118d1_pid&9450_rev&0110_475451787331",bleP)==0x475451787331ULL);
+        assert(parseRemoteMac(L"HID\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&0118D1_PID&9999_REV&0110_475451787331",hidP)==0);
+        assert(parseRemoteMac(L"HID\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&0118D1_PID&9450_REV&ZZZZ_475451787331",hidP)==0);
+        assert(parseRemoteMac(L"HID\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&0118D1_PID&9450_REV&0110_000000000000",hidP)==0);
+        assert(reconnectBackoffMs(0)==1000u&&reconnectBackoffMs(1)==2000u&&reconnectBackoffMs(2)==4000u&&reconnectBackoffMs(3)==5000u&&reconnectBackoffMs(9)==5000u);
+        // Verify KeyTap rebind retry exhaustion (3x @ 500ms) and deferred Voice::caps() resend.
+        RebindState rb;
+        assert(rb.scheduleRetry(1000)&&rb.retryAt==1500&&!rb.retryDue(1499)&&rb.retryDue(1500));
+        assert(rb.beginAttempt()&&rb.tries==1&&rb.scheduleRetry(1500)&&rb.retryAt==2000);
+        assert(rb.beginAttempt()&&rb.tries==2&&rb.scheduleRetry(2000)&&rb.retryAt==2500);
+        assert(rb.beginAttempt()&&rb.tries==3&&!rb.scheduleRetry(2500)&&rb.retryAt==0);
+        rb.onConfirmedKey();
+        assert(rb.tries==0&&rb.scheduleRetry(3000));
+        assert(rb.beginAttempt()&&rb.tries==1);
+        rb.onAttached(3500);
+        assert(rb.capsPending&&!rb.takeCapsIfDue(3724,false));
+        assert(!rb.takeCapsIfDue(3725,true)&&rb.capsPending); // deferred while voice is live
+        assert(rb.takeCapsIfDue(3900,false)&&!rb.capsPending);
+        assert(!rb.takeCapsIfDue(4000,false));
+        rb.onAttached(4100);
+        rb.clearPending();
+        assert(!rb.capsPending&&rb.retryAt==0&&!rb.takeCapsIfDue(5000,false));
+    }
     assert(shortcutText(g[0])==L"Ctrl+Alt+Shift+O");
     assert(shortcutText(g[1])==L"Ctrl+Alt+["&&shortcutText(g[2])==L"Ctrl+Alt+]");
     assert(shortcutText(newProjectChatShortcut(Host::Codex))==L"Ctrl+N");
@@ -109,6 +159,9 @@ static void navigation(){
     assert(host);
     NavDialog dlg;dlg.window=host;dlg.create();
     assert(SendMessageW(dlg.which,CB_GETCOUNT,0,0)==3);
+    assert(dlg.micField&&IsWindowEnabled(dlg.micField));
+    SendMessageW(dlg.micField,WM_KEYDOWN,VK_F13,0);
+    assert((dlg.voice==Binding{VK_F13,0}));
     for(auto b:{c,a,g}){dlg.fill(b);assert(dlg.read()==b);}
     DestroyWindow(host);DeleteObject(dlg.font);
     // Test AgentGroup shortcuts.ini persistence in an isolated temp dir + real disk reload.
@@ -117,6 +170,14 @@ static void navigation(){
         assert(GetTempPathW(MAX_PATH,tmpRoot)>0);
         std::wstring testDir=std::wstring(tmpRoot)+L"rt-nav-test-"+std::to_wstring(GetCurrentProcessId());
         setNavigationConfigDirForTest(testDir.c_str());
+        assert(micBinding()==defaultMicKey);
+        assert(readVoiceMode().empty());
+        assert(writeVoiceMode(L"English")&&readVoiceMode()==L"English");
+        assert(saveMicBinding({VK_F13,0}));
+        clearNavigationCacheForTest();
+        assert((micBinding()==Binding{VK_F13,0}));
+        assert(readVoiceMode()==L"English");
+        assert(!saveMicBinding({'M',kCtrl}));
         assert(bindings(Host::AgentGroup)==g);
         Bindings custom{{{'P',kCtrl|kAlt|kShift},{VK_UP,kCtrl|kAlt},{VK_DOWN,kCtrl|kAlt}}};
         assert(saveBindings(Host::AgentGroup,custom));
@@ -224,6 +285,48 @@ static void protocols(){
     auto p=v.audio(Bytes(100,0x77),1222);assert(p.back()==32767);
     assert(v.audio(Bytes(100,0xff),1223).back()==-32768);
     assert(!v.expired(3100));
+    {
+        // Verify VoiceDiagnostics survives Voice::stop(), formatting & DiagRate throttling.
+        Voice dv;
+        assert(dv.audio(Bytes{},50).empty()&&dv.audio(Bytes(513,0),60).empty());
+        assert(dv.diag.droppedAudioCount==0&&!dv.expired(9999)&&dv.diag.expireReason==0);
+        auto bad=dv.control(Bytes{4,3,5,0x22},100);
+        assert(!dv.live&&!bad.begin&&bad.command==(Bytes{0x0d,0x22}));
+        assert(dv.diag.unsupportedCodecCount==1&&dv.diag.rejectedCodecSeen&&dv.diag.lastRejectedCodec==5&&dv.diag.controlCount==1);
+        assert(formatVoiceDiag(dv.diag).find(L"拒绝codec 5 ×1")!=std::wstring::npos);
+        assert(dv.control(Bytes{4,3,2,0x11},200).begin);
+        assert(dv.audio(Bytes{},210).empty()&&dv.audio(Bytes(513,0),220).empty());
+        assert(dv.diag.droppedAudioCount==2&&dv.diag.lastDroppedLen==513);
+        assert(dv.audio(Bytes(160,0),230).size()==320);
+        assert(dv.diag.lastAudioLen==160&&dv.diag.lastDroppedLen==513);
+        assert(!dv.control(Bytes{0x0b,1,0,0},240).begin);
+        assert(dv.diag.lastCodec==0&&dv.diag.lastRejectedCodec==5);
+        assert(dv.expired(3000)&&dv.diag.expireReason==2);
+        dv.stop();
+        assert(!dv.expired(9999)&&dv.diag.expireReason==2);
+        assert(!dv.live&&dv.diag.controlCount==3&&dv.diag.unsupportedCodecCount==1&&dv.diag.droppedAudioCount==2&&dv.diag.expireReason==2);
+        Voice dv2;
+        assert(dv2.control(Bytes{4,3,2,0x12},1000).begin);
+        dv2.last=59400;
+        assert(!dv2.expired(59499)&&dv2.diag.expireReason==0);
+        assert(dv2.expired(59500)&&dv2.diag.expireReason==1);
+        auto vText=formatVoiceDiag(dv.diag,true);
+        assert(vText.find(L"拒绝codec 5 ×1")!=std::wstring::npos&&vText.find(L"丢包 ×2(len=513)")!=std::wstring::npos&&vText.find(L"2.4s")!=std::wstring::npos);
+        assert(formatVoiceDiag(VoiceDiagnostics{},true).find(L"未收到语音启动指令")!=std::wstring::npos);
+        DiagRate dr;
+        assert(dr.shouldEmit(L"A",1000,false));
+        assert(!dr.shouldEmit(L"A",1100,false));
+        assert(!dr.shouldEmit(L"A",2000,true)); // same text is always deduplicated
+        assert(!dr.shouldEmit(L"B",1200,false));
+        assert(dr.shouldEmit(L"B",1800,false));
+        assert(dr.shouldEmit(L"C",1850,true));
+        assert(!testPassedCounts(5,0,126u)&&!testPassedCounts(0,100,126u)&&!testPassedCounts(5,100,62u)&&testPassedCounts(5,100,126u));
+        assert(allowFinalDiag(true,7,7,Type::Diag));
+        assert(!allowFinalDiag(false,7,7,Type::Diag));
+        assert(!allowFinalDiag(true,7,6,Type::Diag));
+        assert(!allowFinalDiag(true,7,7,Type::Down));
+        assert(!allowFinalDiag(true,7,7,Type::Sound));
+    }
     assert(gesture(Key::Ok,180)==Gesture::Choose&&gesture(Key::Ok,750)==Gesture::Send);
     assert(gesture(Key::Ok,6500)==Gesture::None&&gesture(Key::Ok,3)==Gesture::None);
     assert(gesture(Key::Home,600)==Gesture::Projects&&gesture(Key::Voice,900)==Gesture::None);
@@ -305,6 +408,31 @@ static void storageAndComponents(){
     KeyStore reader(dir.wstring());
     std::wstring loaded;
     assert(reader.load(Region::China,loaded)&&loaded==first);
+    // Isolated INI + isolated synthetic DPAPI store, including invalid ciphertext.
+    setNavigationConfigDirForTest(dir.c_str());
+    State restored;
+    Secret saved;
+    restoreVoice(reader,restored,saved);
+    assert(restored.mode==Mode::MiMo&&restored.keyReady&&saved.remembered&&saved.key==first);
+    assert(writeVoiceMode(L"Offline"));
+    restoreVoice(reader,restored,saved);
+    assert(restored.mode==Mode::Offline&&restored.keyReady&&saved.key==first);
+    assert(writeVoiceMode(L"MiMo"));
+    {std::ofstream bad(dir/L"mimo-cn.dpapi",std::ios::binary|std::ios::trunc);bad<<"broken";}
+    restoreVoice(reader,restored,saved);
+    assert(restored.mode==Mode::Offline&&!restored.keyReady&&saved.key.empty()&&!restored.micNote.empty());
+    assert(writer.save(Region::China,first));
+    setNavigationConfigDirForTest(nullptr);
+    fs::remove(dir/L"shortcuts.ini");
+    Secret cached;
+    cached.key=loaded;cached.remembered=true;
+    cached.leaveCloud();
+    assert(cached.key==first&&cached.remembered);
+    cached.clear();
+    assert(!cached.remembered&&cached.key.empty());
+    cached.key=first;
+    cached.leaveCloud();
+    assert(cached.key.empty());
     assert(!reader.load(Region::Europe,loaded)&&loaded.empty());
     fs::copy_file(dir/L"mimo-cn.dpapi",dir/L"mimo-ams.dpapi");
     assert(!reader.load(Region::Europe,loaded)&&loaded.empty());
@@ -321,7 +449,39 @@ static void storageAndComponents(){
     s.initialization=S_OK;assert(audioState(s)==AudioState::Ready);
     puts("Passed: isolated DPAPI fixtures, saved-key reload, overwrite, endpoint separation, deletion, cable states.");
 }
+static void localMicCases(){
+    using namespace rt;
+    assert(eligibleMic(L"麦克风 (Realtek(R) Audio)",true));
+    assert(eligibleMic(L"Microphone (USB Audio)",true));
+    assert(!eligibleMic(L"CABLE Output (VB-Audio Virtual Cable)",true));
+    assert(!eligibleMic(L"Stereo MIX",true)&&!eligibleMic(L"虚拟麦克风",true));
+    assert(!eligibleMic(L"Line input",false)&&!eligibleMic(L"",true));
+    assert(micMode(Mode::MiMo)&&micMode(Mode::Offline)&&micMode(Mode::English));
+    assert(!micMode(Mode::Codex)&&!micMode(Mode::CableOnly));
+    assert(isolateLocal(true,Type::Sound)&&isolateLocal(true,Type::Start)&&isolateLocal(true,Type::End));
+    assert(!isolateLocal(false,Type::Sound)&&!isolateLocal(true,Type::Lost));
+    assert(!endOnBleLoss(true,true)&&endOnBleLoss(true,false)&&!endOnBleLoss(false,false));
+    assert(micModifiers({'V',kCtrl|kAlt})==(MOD_CONTROL|MOD_ALT|MOD_NOREPEAT));
+    assert(restoreMode(L"",false,false)==Mode::Codex);
+    assert(restoreMode(L"MiMo",false,false)==Mode::Offline);
+    assert(restoreMode(L"invalid",true,false)==Mode::Offline);
+    for(auto m:{Mode::Codex,Mode::MiMo,Mode::Offline,Mode::English,Mode::CableOnly})
+        assert(restoreMode(modeToken(m),true,false)==m);
+    assert(!usableMicKey(newProjectChatShortcut(Host::AgentGroup)));
+    uint64_t generation=9;
+    Envelope stale{{Type::Info},nullptr,0,false,true,generation};
+    std::deque<Envelope> pending{stale,{{Type::Lost},nullptr,0},stale};
+    discardMicToggles(pending,generation);
+    assert(stale.micEpoch!=generation&&pending.size()==1&&pending.front().signal.type==Type::Lost);
+    puts("K1 mode restore, new-group conflict and stale toggle guards OK");
+    assert(usableMicKey(defaultMicKey)&&usableMicKey({VK_F24,0}));
+    assert(!usableMicKey({VK_F8,kCtrl|kAlt})&&!usableMicKey({'V',0}));
+    assert(!usableMicKey({'G',7})&&!usableMicKey({'N',kCtrl|kAlt}));
+    assert(shortcutText({VK_F13,0})==L"F13");
+    puts("K1 mic selection, routing isolation and hotkey guards OK");
+}
 int main(){
+    localMicCases();
     SetConsoleOutputCP(CP_UTF8);
     winrt::init_apartment();
     storageAndComponents();

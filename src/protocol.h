@@ -41,36 +41,57 @@ struct Edge {
     bool begin=false,end=false;
     Bytes command;
 };
+// Diagnostics only: wire/protocol behaviour of Voice is unchanged.
+struct VoiceDiagnostics {
+    bool controlSeen=false;
+    unsigned controlCount=0;
+    uint8_t lastOpcode=0,lastVersion=0,lastCodec=0,lastStream=0; // bytes of latest control packet
+    unsigned unsupportedCodecCount=0; // control 0x04 with codec other than 1/2
+    uint8_t lastRejectedCodec=0;      // codec byte of the most recent rejected 0x04 control
+    bool rejectedCodecSeen=false;     // true once any control 0x04 codec has been rejected
+    unsigned droppedAudioCount=0;     // audio packet empty or >512 bytes
+    unsigned lastAudioLen=0;          // byte length of latest audio notification
+    unsigned lastDroppedLen=0;        // byte length of the most recent dropped audio notification
+    uint8_t expireReason=0;           // 0 none, 1 total>=58.5s, 2 gap>2.4s
+};
 struct Voice {
     Decoder dec;
     bool live=false,halfRate=false;
     std::optional<uint8_t> stream;
     Ms began=0,last=0;
+    mutable VoiceDiagnostics diag;
     static Bytes caps(){return {0x0a,1,0,0,3,3};}
     Edge stop(){
         Edge e{false,live,{}};
         if(stream)e.command={0x0d,*stream};
-        *this=Voice{};
+        // Reset protocol state only; diagnostic counters survive across stops.
+        live=false;halfRate=false;stream.reset();began=last=0;dec={};
         return e;
     }
     Edge control(std::span<const uint8_t> d,Ms now){
         if(d.empty())return {};
+        diag.controlSeen=true;
+        ++diag.controlCount;
+        diag.lastOpcode=d[0];
+        diag.lastVersion=d.size()>1?d[1]:0;
+        diag.lastCodec=d.size()>2?d[2]:0;
+        diag.lastStream=d.size()>3?d[3]:0;
         switch(d[0]){
         case 0x0b: // capabilities, no audio input until a physical press
             return {};
         case 0x08:case 0x0c:
             if(live)return {};
-            live=true;began=last=now;
+            live=true;began=last=now;diag.expireReason=0;
             return {true,false,{0x0c,0}};
         case 0x04:{
             if(d.size()<4)return {};
-            if(d[2]!=1 && d[2]!=2)return {false,false,{0x0d,d[3]}};
+            if(d[2]!=1 && d[2]!=2){++diag.unsupportedCodecCount;diag.lastRejectedCodec=d[2];diag.rejectedCodecSeen=true;return {false,false,{0x0d,d[3]}};}
             if(live && stream==d[3])return {};
             Edge e;
             if(stream)e=stop();
             e.begin=!live;
             if(e.begin)began=now;
-            last=now;live=true;halfRate=d[2]==1;stream=d[3];dec={};
+            last=now;live=true;halfRate=d[2]==1;stream=d[3];dec={};diag.expireReason=0;
             return e;
         }
         case 0x0a:
@@ -84,10 +105,17 @@ struct Voice {
         }
     }
     PCM audio(std::span<const uint8_t> d,Ms now){
-        if(!live||d.empty()||d.size()>512)return {};
+        diag.lastAudioLen=unsigned(d.size());
+        if(!live)return {};
+        if(d.empty()||d.size()>512){++diag.droppedAudioCount;diag.lastDroppedLen=unsigned(d.size());return {};}
         last=now;return dec.decode(d,halfRate);
     }
-    bool expired(Ms t) const {return live && (t-began>=58500 || t-last>2400);}
+    bool expired(Ms t) const {
+        if(!live)return false;
+        if(t-began>=58500){diag.expireReason=1;return true;}
+        if(t-last>2400){diag.expireReason=2;return true;}
+        return false;
+    }
 };
 enum class Key {Unknown,Up,Down,Left,Right,Ok,Back,Home,YouTube,Netflix,VolumeUp,VolumeDown,Mute,Voice};
 inline constexpr size_t mappedKeyCount=size_t(Key::Netflix)+1;

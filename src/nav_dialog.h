@@ -5,6 +5,24 @@ namespace rt {
 struct NavDialog{
     HWND window{},parent{},which{};
     std::array<HWND,3> fields{};
+    HWND micField{};
+    Binding voice=defaultMicKey;
+    void displayVoice(){SetWindowTextW(micField,shortcutText(voice).c_str());}
+    static LRESULT CALLBACK record(HWND h,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data){
+        auto& dlg=*reinterpret_cast<NavDialog*>(data);
+        if(m==WM_GETDLGCODE&&wp!=VK_TAB&&wp!=VK_ESCAPE&&wp!=VK_RETURN)return DLGC_WANTALLKEYS;
+        if((m==WM_KEYDOWN||m==WM_SYSKEYDOWN)&&wp!=VK_TAB&&wp!=VK_ESCAPE&&wp!=VK_RETURN){
+            if(wp==VK_MENU||wp==VK_CONTROL||wp==VK_SHIFT||wp==VK_PROCESSKEY)return 0;
+            unsigned mods=(GetKeyState(VK_CONTROL)<0?kCtrl:0u)|(GetKeyState(VK_MENU)<0?kAlt:0u)|
+                          (GetKeyState(VK_SHIFT)<0?kShift:0u);
+            Binding b{static_cast<unsigned>(wp),mods};
+            if(usableMicKey(b)&&GetKeyState(VK_LWIN)>=0&&GetKeyState(VK_RWIN)>=0){
+                dlg.voice=b;dlg.displayVoice();
+            }else MessageBeep(MB_ICONWARNING);
+            return 0;
+        }
+        return DefSubclassProc(h,m,wp,lp);
+    }
     int dpi=96;
     HFONT font{};
     Host host=Host::Codex;
@@ -44,10 +62,14 @@ struct NavDialog{
             fields[i]=add(HOTKEY_CLASSW,L"",WS_TABSTOP|WS_BORDER,181,72+44*i,242,30,20+i);
         }
         fill(bindings(host));
-        add(L"STATIC",L"点右边的框后按组合键。这里仅修改遥控器发出的快捷键，需与应用内的快捷键一致。请逐个应用保存。",SS_LEFT,20,207,407,54);
-        add(L"BUTTON",L"恢复默认",WS_TABSTOP,20,269,102,34,32);
-        add(L"BUTTON",L"取消",WS_TABSTOP,236,269,87,34,IDCANCEL);
-        add(L"BUTTON",L"保存",WS_TABSTOP|BS_DEFPUSHBUTTON,333,269,90,34,IDOK);
+        add(L"STATIC",L"本机麦 · 全局语音键",0,20,208,162,28);
+        micField=add(L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_READONLY,181,204,242,30,23);
+        voice=micBinding();displayVoice();
+        if(!SetWindowSubclass(micField,record,1,reinterpret_cast<DWORD_PTR>(this)))EnableWindow(micField,FALSE);
+        add(L"STATIC",L"点框后按键。语音用 Ctrl+Alt+字母（可加 Shift）或单键 F13–F24。前三项按应用保存，语音键全局共用。",SS_LEFT,20,247,407,54);
+        add(L"BUTTON",L"恢复默认",WS_TABSTOP,20,310,102,34,32);
+        add(L"BUTTON",L"取消",WS_TABSTOP,236,310,87,34,IDCANCEL);
+        add(L"BUTTON",L"保存",WS_TABSTOP|BS_DEFPUSHBUTTON,333,310,90,34,IDOK);
     }
     static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM wp,LPARAM lp){
         auto* d=reinterpret_cast<NavDialog*>(GetWindowLongPtrW(w,GWLP_USERDATA));
@@ -64,13 +86,23 @@ struct NavDialog{
                 d->host=sel==1?Host::Antigravity:sel==2?Host::AgentGroup:Host::Codex;
                 d->fill(bindings(d->host));return 0;
             }
-            if(id==32){d->fill(defaults(d->host));return 0;}
+            if(id==32){d->fill(defaults(d->host));d->voice=defaultMicKey;d->displayVoice();return 0;}
             if(id==IDOK){
                 auto keys=d->read();
                 if(!validBindings(keys)){
                     MessageBoxW(w,L"请设置三组不同的组合键，带 Ctrl 或 Alt。请避免关闭窗口、语音或输入框记忆快捷键。",L"无法保存",MB_ICONINFORMATION);return 0;
                 }
-                if(!saveBindings(d->host,keys)){MessageBoxW(w,L"无法保存本机快捷键。",L"保存失败",MB_ICONWARNING);return 0;}
+                for(auto hostId:{Host::Codex,Host::Antigravity,Host::AgentGroup}){
+                    auto check=hostId==d->host?keys:bindings(hostId);
+                    for(auto b:check)if(b==d->voice){
+                        MessageBoxW(w,L"语音键不能与导航快捷键相同。",L"组合键冲突",MB_ICONWARNING);return 0;
+                    }
+                }
+                if(!RegisterHotKey(w,11,micModifiers(d->voice),d->voice.key)){
+                    MessageBoxW(w,L"该语音键已被占用，请换一组。",L"组合键冲突",MB_ICONWARNING);return 0;
+                }
+                UnregisterHotKey(w,11);
+                if(!saveBindings(d->host,keys)||!saveMicBinding(d->voice)){MessageBoxW(w,L"无法保存本机快捷键。",L"保存失败",MB_ICONWARNING);return 0;}
                 d->saved=true;DestroyWindow(w);return 0;
             }
             if(id==IDCANCEL){DestroyWindow(w);return 0;}
@@ -84,7 +116,7 @@ struct NavDialog{
         WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=proc;wc.lpszClassName=L"RemoteTalk.Navigation";
         wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
         RegisterClassW(&wc);
-        RECT p{},r{0,0,px(443),px(323)};GetWindowRect(parent,&p);
+        RECT p{},r{0,0,px(443),px(365)};GetWindowRect(parent,&p);
         DWORD style=WS_POPUP|WS_CAPTION|WS_SYSMENU;
         AdjustWindowRectExForDpi(&r,style,FALSE,WS_EX_DLGMODALFRAME,dpi);
         HWND h=CreateWindowExW(WS_EX_DLGMODALFRAME,wc.lpszClassName,L"项目与对话 · 组合键",style,

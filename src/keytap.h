@@ -19,6 +19,8 @@ class KeyTap {
     bool winsock=false;
     unsigned audio=0,control=0;
     std::string pending;
+    std::wstring error_;
+    KeyDiagnostics diag_{};
     static DWORD service(){
         SC_HANDLE manager=OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT);
         if(!manager)return 0;
@@ -68,30 +70,36 @@ public:
         pending.clear();
     }
     bool live()const{return sock!=INVALID_SOCKET&&notify!=WSA_INVALID_EVENT;}
+    const std::wstring& lastError()const{return error_;}
+    const KeyDiagnostics& diagnostics()const{return diag_;}
     HANDLE event()const{return notify;}
     bool attach(unsigned txDecl,unsigned audioDecl,unsigned controlDecl){
         close();
+        error_.clear();
+        diag_={};
+        auto failMsg=[&](const wchar_t* msg){error_=msg;close();return false;};
         // The 26.2 key channel is valid only for this verified service layout.
-        if(txDecl!=0x39||audioDecl!=0x3b||controlDecl!=0x3e)return false;
-        auto pid=service(),p=static_cast<DWORD>(port());
-        if(!pid||!p)return false;
+        if(txDecl!=0x39||audioDecl!=0x3b||controlDecl!=0x3e)return failMsg(L"补键服务句柄布局不匹配");
+        auto pid=service();
+        if(!pid)return failMsg(L"补键服务未运行");
+        auto p=static_cast<DWORD>(port());
+        if(!p)return failMsg(L"补键端口文件缺失或无效");
         WSADATA data{};
-        if(!winsock){if(WSAStartup(MAKEWORD(2,2),&data)!=0)return false;winsock=true;}
-        if(!trusted(p,pid))return false;
+        if(!winsock){if(WSAStartup(MAKEWORD(2,2),&data)!=0)return failMsg(L"补键网络初始化失败");winsock=true;}
+        if(!trusted(p,pid))return failMsg(L"补键端口 PID 校验失败");
         sock=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
-        if(sock==INVALID_SOCKET)return false;
-        auto fail=[&](){close();return false;};
+        if(sock==INVALID_SOCKET)return failMsg(L"补键套接字创建失败");
         sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(u_short(p));address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-        if(connect(sock,reinterpret_cast<sockaddr*>(&address),sizeof(address))!=0)return fail();
+        if(connect(sock,reinterpret_cast<sockaddr*>(&address),sizeof(address))!=0)return failMsg(L"补键服务连接失败");
         sockaddr_in me{};int len=sizeof(me);
-        if(getsockname(sock,reinterpret_cast<sockaddr*>(&me),&len)!=0||!trusted(p,pid,ntohs(me.sin_port)))return fail();
+        if(getsockname(sock,reinterpret_cast<sockaddr*>(&me),&len)!=0||!trusted(p,pid,ntohs(me.sin_port)))return failMsg(L"补键连接 PID 校验失败");
         // WinRT exposes declaration handles; the ATT value follows the declaration.
         audio=audioDecl+1;control=controlDecl+1;
         char request[96]{};
         int size=sprintf_s(request,"target %x 0a0100000303 %x,%x\n",txDecl+1,audio,control);
-        if(size<=0||send(sock,request,size,0)!=size)return fail();
+        if(size<=0||send(sock,request,size,0)!=size)return failMsg(L"补键绑定请求发送失败");
         notify=WSACreateEvent();
-        if(!notify||WSAEventSelect(sock,notify,FD_READ|FD_CLOSE)!=0)return fail();
+        if(!notify||WSAEventSelect(sock,notify,FD_READ|FD_CLOSE)!=0)return failMsg(L"补键事件监听失败");
         return true;
     }
     template<class Handler> void drain(Handler emit){
@@ -105,7 +113,7 @@ public:
             if(n<=0){close();return;}
             for(int i=0;i<n;++i){
                 if(bytes[i]=='\n'){
-                    Reading val=parseNotice(pending);pending.clear();
+                    Reading val=parseNotice(pending,&diag_);pending.clear();
                     if(val.kind!=Notice::None&&val.channel!=audio&&val.channel!=control)emit(val);
                 }else if(bytes[i]!='\r'){
                     if(pending.size()>=96){close();return;}

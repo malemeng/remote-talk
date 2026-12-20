@@ -82,11 +82,28 @@ inline auto sequence(Binding b){
 inline Binding bindingFor(const Bindings& b,Gesture g){
     return b[g==Gesture::Older?1:g==Gesture::Newer?2:0];
 }
+inline constexpr Binding defaultMicKey{'V',kCtrl|kAlt|kShift};
+inline bool usableMicKey(Binding b){
+    if(b.mods==0)return b.key>=VK_F13&&b.key<=VK_F24;
+    if(!usable(b)||(b.mods&(kCtrl|kAlt))!=(kCtrl|kAlt))return false;
+    if(b.mods==7&&(b.key=='I'||b.key=='G'||b.key=='O'))return false;
+    return b!=newProjectChatShortcut(Host::AgentGroup);
+}
+inline UINT micModifiers(Binding b){
+    // HOTKEYF_SHIFT/ALT and RegisterHotKey's MOD_SHIFT/ALT use opposite bits.
+    return MOD_NOREPEAT|((b.mods&kCtrl)?MOD_CONTROL:0u)|
+           ((b.mods&kAlt)?MOD_ALT:0u)|((b.mods&kShift)?MOD_SHIFT:0u);
+}
+std::wstring readVoiceMode();
+bool writeVoiceMode(const wchar_t* mode);
+Binding micBinding();
+bool saveMicBinding(Binding b);
 inline std::wstring shortcutText(Binding b){
     std::wstring s;
     if(b.mods&kCtrl)s+=L"Ctrl+";
     if(b.mods&kAlt)s+=L"Alt+";
     if(b.mods&kShift)s+=L"Shift+";
+    if(b.key>=VK_F13&&b.key<=VK_F24)return s+L"F"+std::to_wstring(b.key-VK_F1+1);
     switch(b.key){
         case VK_OEM_4:return s+L"[";
         case VK_OEM_6:return s+L"]";

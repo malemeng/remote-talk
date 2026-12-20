@@ -33,6 +33,36 @@ std::wstring config(bool write){
     return folder+L"\\shortcuts.ini";
 }
 }
+std::wstring readVoiceMode(){
+    std::scoped_lock lock(guard);
+    auto path=config(false);
+    wchar_t value[40]{};
+    if(!path.empty())GetPrivateProfileStringW(L"Voice",L"Mode",L"",value,40,path.c_str());
+    return value;
+}
+bool writeVoiceMode(const wchar_t* mode){
+    std::scoped_lock lock(guard);
+    auto path=config(true);
+    return !path.empty()&&WritePrivateProfileStringW(L"Voice",L"Mode",mode,path.c_str());
+}
+Binding micBinding(){
+    std::scoped_lock lock(guard);
+    auto path=config(false);
+    wchar_t line[48]{};
+    Binding b{};
+    wchar_t extra{};
+    if(!path.empty()&&GetPrivateProfileStringW(L"Voice",L"LocalMic",L"",line,48,path.c_str())&&
+       swscanf_s(line,L"%u,%u%c",&b.key,&b.mods,&extra,1u)==2&&usableMicKey(b))return b;
+    return defaultMicKey;
+}
+bool saveMicBinding(Binding b){
+    if(!usableMicKey(b))return false;
+    std::scoped_lock lock(guard);
+    auto path=config(true);
+    wchar_t line[48]{};
+    swprintf_s(line,L"%u,%u",b.key,b.mods);
+    return !path.empty()&&WritePrivateProfileStringW(L"Voice",L"LocalMic",line,path.c_str())!=0;
+}
 Bindings bindings(Host app){
     if(app==Host::Other)return {};
     std::scoped_lock lock(guard);

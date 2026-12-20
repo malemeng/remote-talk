@@ -12,40 +12,58 @@ struct Reading {
     unsigned code=0;
     unsigned length=0,second=0;
 };
-inline Reading parseNotice(std::string_view line){
-    if(line=="truncated")return {Notice::Unavailable};
-    if(line=="unbound")return {Notice::Detached};
+// Diagnostics only: strict accept/reject semantics of parseNotice stay unchanged.
+struct KeyDiagnostics {
+    unsigned reports=0;          // total `report ...` lines seen
+    unsigned ignoredHandle=0;    // report rejected because handle != 0x29
+    unsigned badShape=0;         // malformed length/hex/selector/padding
+    unsigned truncated=0;        // `truncated` lines (sensitive logging missing)
+    unsigned detached=0;         // `unbound` lines
+    unsigned accepted=0;         // valid Key/Cancel reports after the 0x29 filter
+    unsigned lastHandle=0;       // hex handle of the last report line
+    unsigned lastLen=0;          // payload byte length of the last report
+    unsigned lastCode=0, second=0; // selector values of the last accepted report
+};
+inline Reading parseNotice(std::string_view line,KeyDiagnostics* diag){
+    if(line=="truncated"){if(diag)++diag->truncated;return {Notice::Unavailable};}
+    if(line=="unbound"){if(diag)++diag->detached;return {Notice::Detached};}
     if(!line.starts_with("report "))return {};
+    if(diag)++diag->reports;
     line.remove_prefix(7);
     auto split=line.find(' ');
-    if(split==line.npos||!split||split>4)return {};
+    if(split==line.npos||!split||split>4){if(diag)++diag->badShape;return {};}
     unsigned handle=0;
     const char* end=line.data()+split;
     auto result=std::from_chars(line.data(),end,handle,16);
+    if(result.ptr!=end||result.ec!=std::errc{}){if(diag)++diag->badShape;return {};}
+    if(diag)diag->lastHandle=handle;
     // 18D1:9450 A0 26.2, report 1 at ATT 0x29. 0x1D is battery, not a key.
-    if(handle!=0x29||result.ptr!=end||result.ec!=std::errc{})return {};
+    if(handle!=0x29){if(diag)++diag->ignoredHandle;return {};}
     line.remove_prefix(split+1);
-    if(line.empty()||line.size()%2||line.size()>16)return {};
+    if(line.empty()||line.size()%2||line.size()>16){if(diag){++diag->badShape;diag->lastLen=unsigned((line.size()+1)/2);}return {};}
     std::array<uint8_t,8> bytes{};
     unsigned size=unsigned(line.size()/2);
+    if(diag)diag->lastLen=size;
     for(unsigned i=0;i<size;i++){
         auto p=line.data()+i*2;
         auto conv=std::from_chars(p,p+2,bytes[i],16);
-        if(conv.ptr!=p+2||conv.ec!=std::errc{})return {};
+        if(conv.ptr!=p+2||conv.ec!=std::errc{}){if(diag)++diag->badShape;return {};}
     }
     // HOGP characteristic values have no leading report ID. The Windows sample
     // for A0 26.2 has the selector in slot 0, followed by seven padding bytes.
-    if(size!=1&&size!=2&&size!=8)return {};
-    if(bytes[0]>17||bytes[1]>17)return {};
-    for(unsigned j=2;j<size;++j)if(bytes[j])return {};
+    if(size!=1&&size!=2&&size!=8){if(diag)++diag->badShape;return {};}
+    if(bytes[0]>17||bytes[1]>17){if(diag)++diag->badShape;return {};}
+    for(unsigned j=2;j<size;++j)if(bytes[j]){if(diag)++diag->badShape;return {};}
     // Only Home + left/right is allowed to consume two simultaneous slots.
     // A release of an unrelated chord must never be interpreted as Send.
     if(bytes[1]){
-        if(!projectPair(selector(bytes[0]),selector(bytes[1])))return {Notice::Cancel,handle};
+        if(!projectPair(selector(bytes[0]),selector(bytes[1]))){if(diag){++diag->accepted;diag->lastCode=bytes[0];diag->second=bytes[1];}return {Notice::Cancel,handle};}
         if(bytes[1]==10)std::swap(bytes[0],bytes[1]);
     }
+    if(diag){++diag->accepted;diag->lastCode=bytes[0];diag->second=bytes[1];}
     return {Notice::Key,handle,bytes[0],size,bytes[1]};
 }
+inline Reading parseNotice(std::string_view line){return parseNotice(line,nullptr);}
 // This remote uses a selector array, not a bit mask. Zero releases the held key.
 inline Key selector(unsigned n){
     constexpr Key entries[]={Key::Unknown,Key::Unknown,Key::Unknown,Key::Up,Key::Down,

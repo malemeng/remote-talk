@@ -27,36 +27,49 @@ using namespace winrt::Windows::Storage::Streams;
 using namespace winrt::Windows::Foundation;
 using namespace winrt::Windows::Devices::Enumeration;
 namespace {
-struct Problem{const wchar_t* note;};
+struct Problem{std::wstring note;};
 constexpr winrt::guid uuid(unsigned short id){
     return {0xab5e0000u+id,0x5a21,0x4f05,{0xbc,0x7d,0xaf,1,0xf6,0x17,0xb6,0x64}};
 }
-struct Candidate {std::wstring path;uint64_t address;};
+struct Candidate {std::wstring path;uint64_t address;bool hasHid=true;};
 std::vector<Candidate> targets(){
+    constexpr std::wstring_view hidPrefix=L"HID\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&0118D1_PID&9450_REV&";
+    constexpr std::wstring_view blePrefix=L"BTHLEDEVICE\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&0118D1_PID&9450_REV&";
+    std::vector<Candidate> out;
+    std::set<uint64_t> seen;
     GUID hid{};HidD_GetHidGuid(&hid);
     HDEVINFO devices=SetupDiGetClassDevsW(&hid,nullptr,nullptr,DIGCF_PRESENT|DIGCF_DEVICEINTERFACE);
-    if(devices==INVALID_HANDLE_VALUE)return {};
-    struct Guard {HDEVINFO d;~Guard(){SetupDiDestroyDeviceInfoList(d);}} guard{devices};
-    std::vector<Candidate> out;
-    SP_DEVICE_INTERFACE_DATA item{};item.cbSize=sizeof(item);
-    for(DWORD i=0;SetupDiEnumDeviceInterfaces(devices,nullptr,&hid,i,&item);++i){
-        DWORD needed=0;
-        SetupDiGetDeviceInterfaceDetailW(devices,&item,nullptr,0,&needed,nullptr);
-        if(needed<sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)||needed>65536)continue;
-        std::vector<BYTE> buf(needed);auto* detail=reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
-        detail->cbSize=sizeof(*detail);
-        SP_DEVINFO_DATA node{};node.cbSize=sizeof(node);
-        if(!SetupDiGetDeviceInterfaceDetailW(devices,&item,detail,needed,nullptr,&node))continue;
-        wchar_t name[512]{};
-        if(!SetupDiGetDeviceInstanceIdW(devices,&node,name,static_cast<DWORD>(std::size(name)),nullptr))continue;
-        std::wstring id(name);
-        std::transform(id.begin(),id.end(),id.begin(),[](wchar_t c){return wchar_t(towupper(c));});
-        const std::wstring prefix=L"HID\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&0118D1_PID&9450_REV&0110_";
-        if(!id.starts_with(prefix)||id.size()<prefix.size()+13)continue;
-        auto mac=id.substr(prefix.size(),12);
-        if(mac.find_first_not_of(L"0123456789ABCDEF")!=std::wstring::npos)continue;
-        auto addr=wcstoull(mac.c_str(),nullptr,16);
-        if(addr)out.push_back({detail->DevicePath,addr});
+    if(devices!=INVALID_HANDLE_VALUE){
+        struct Guard {HDEVINFO d;~Guard(){SetupDiDestroyDeviceInfoList(d);}} guard{devices};
+        SP_DEVICE_INTERFACE_DATA item{};item.cbSize=sizeof(item);
+        for(DWORD i=0;SetupDiEnumDeviceInterfaces(devices,nullptr,&hid,i,&item);++i){
+            DWORD needed=0;
+            SetupDiGetDeviceInterfaceDetailW(devices,&item,nullptr,0,&needed,nullptr);
+            if(needed<sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)||needed>65536)continue;
+            std::vector<BYTE> buf(needed);auto* detail=reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
+            detail->cbSize=sizeof(*detail);
+            SP_DEVINFO_DATA node{};node.cbSize=sizeof(node);
+            if(!SetupDiGetDeviceInterfaceDetailW(devices,&item,detail,needed,nullptr,&node))continue;
+            wchar_t name[512]{};
+            if(!SetupDiGetDeviceInstanceIdW(devices,&node,name,static_cast<DWORD>(std::size(name)),nullptr))continue;
+            auto addr=parseRemoteMac(name,hidPrefix);
+            if(addr&&seen.insert(addr).second)out.push_back({detail->DevicePath,addr,true});
+        }
+    }
+    // Fallback: if the HOGP HID child disappeared while the paired BTHLEDEVICE node is still present,
+    // keep the 18D1:9450 MAC so connect() can still attempt GATT voice + KeyTap and report exact state.
+    if(out.empty()){
+        HDEVINFO ble=SetupDiGetClassDevsW(nullptr,L"BTHLEDEVICE",nullptr,DIGCF_ALLCLASSES|DIGCF_PRESENT);
+        if(ble!=INVALID_HANDLE_VALUE){
+            struct Guard {HDEVINFO d;~Guard(){SetupDiDestroyDeviceInfoList(d);}} guard{ble};
+            SP_DEVINFO_DATA node{};node.cbSize=sizeof(node);
+            for(DWORD i=0;SetupDiEnumDeviceInfo(ble,i,&node);++i){
+                wchar_t name[512]{};
+                if(!SetupDiGetDeviceInstanceIdW(ble,&node,name,static_cast<DWORD>(std::size(name)),nullptr))continue;
+                auto addr=parseRemoteMac(name,blePrefix);
+                if(addr&&seen.insert(addr).second)out.push_back({{},addr,false});
+            }
+        }
     }
     return out;
 }
@@ -104,8 +117,8 @@ struct Hid {
         held.swap(next);return begin();
     }
 };
-template<class Op>auto wait(const Op& op){
-    if(op.wait_for(4s)==AsyncStatus::Started){op.Cancel();throw Problem{L"蓝牙响应超时"};}
+template<class Op,class Rep,class Period>auto wait(const Op& op,std::chrono::duration<Rep,Period> timeout,const wchar_t* stage){
+    if(op.wait_for(timeout)==AsyncStatus::Started){op.Cancel();throw Problem{stage};}
     return op.GetResults();
 }
 struct Note{bool audio;Bytes data;};
@@ -129,22 +142,24 @@ struct Inbox {
     }
 };
 struct Subscription {
+    BluetoothLEDevice dev{nullptr};
     GattCharacteristic ch{nullptr};
     winrt::event_token event{};
     bool subscribed=false;
-    void listen(GattCharacteristic c,const std::shared_ptr<Inbox>& q,bool audio){
-        ch=c;
+    void listen(BluetoothLEDevice d,GattCharacteristic c,const std::shared_ptr<Inbox>& q,bool audio){
+        dev=d;ch=c;
         event=ch.ValueChanged([q,audio](auto&&,const GattValueChangedEventArgs& arg){q->push(audio,arg);});
         auto mode=(uint32_t(ch.CharacteristicProperties())&uint32_t(GattCharacteristicProperties::Notify))?
             GattClientCharacteristicConfigurationDescriptorValue::Notify:GattClientCharacteristicConfigurationDescriptorValue::Indicate;
-        if(wait(ch.WriteClientCharacteristicConfigurationDescriptorAsync(mode))!=GattCommunicationStatus::Success)
+        if(wait(ch.WriteClientCharacteristicConfigurationDescriptorAsync(mode),4s,L"订阅语音通知超时")!=GattCommunicationStatus::Success)
             throw Problem{L"语音通知被拒绝，请检查其他遥控器程序"};
         subscribed=true;
     }
     ~Subscription(){
         if(ch)try{
             ch.ValueChanged(event);
-            if(subscribed){
+            // Skip 650ms CCCD unsubscribe write when the BLE link is already gone.
+            if(subscribed&&dev&&dev.ConnectionStatus()==BluetoothConnectionStatus::Connected){
                 auto op=ch.WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue::None);
                 if(op.wait_for(650ms)==AsyncStatus::Started)op.Cancel();
             }
@@ -156,15 +171,15 @@ void connect(std::stop_token stop,const Callback& fn,bool inspectOnly=false,bool
     if(unit.empty())throw Problem{L"请在 Windows 蓝牙中连接 Chromecast Remote"};
     if(unit.size()!=1)throw Problem{L"有多只同型号设备，已暂停连接"};
     auto& target=unit.front();
-    auto dev=wait(BluetoothLEDevice::FromBluetoothAddressAsync(target.address));
+    auto dev=wait(BluetoothLEDevice::FromBluetoothAddressAsync(target.address),12s,L"打开蓝牙设备超时");
     if(!dev || dev.BluetoothAddress()!=target.address || !dev.DeviceInformation().Pairing().IsPaired())
         throw Problem{L"请确认遥控器已配对"};
     if(dev.ConnectionStatus()!=BluetoothConnectionStatus::Connected)throw Problem{L"等待遥控器唤醒"};
-    auto services=wait(dev.GetGattServicesForUuidAsync(uuid(1),BluetoothCacheMode::Uncached));
+    auto services=wait(dev.GetGattServicesForUuidAsync(uuid(1),BluetoothCacheMode::Uncached),12s,L"发现语音服务超时");
     if(services.Status()!=GattCommunicationStatus::Success||services.Services().Size()!=1)throw Problem{L"语音服务暂不可用，请唤醒遥控器"};
     auto svc=services.Services().GetAt(0);
     auto characteristic=[&](unsigned short id){
-        auto chars=wait(svc.GetCharacteristicsForUuidAsync(uuid(id),BluetoothCacheMode::Uncached));
+        auto chars=wait(svc.GetCharacteristicsForUuidAsync(uuid(id),BluetoothCacheMode::Uncached),12s,L"读取语音特征超时");
         if(chars.Status()==GattCommunicationStatus::AccessDenied)
             throw Problem{L"语音接口被占用或访问被拒绝"};
         if(chars.Status()==GattCommunicationStatus::Unreachable)
@@ -180,27 +195,41 @@ void connect(std::stop_token stop,const Callback& fn,bool inspectOnly=false,bool
     if(inspectOnly||stop.stop_requested())return;
     auto q=std::make_shared<Inbox>();
     Subscription a,b;
-    if(!keysOnly){a.listen(audio,q,true);b.listen(control,q,false);}
+    if(!keysOnly){a.listen(dev,audio,q,true);b.listen(dev,control,q,false);}
     auto send=[&](const Bytes& d){
         if(d.empty())return;
         DataWriter writer;writer.WriteBytes(d);
         auto mode=(uint32_t(tx.CharacteristicProperties())&uint32_t(GattCharacteristicProperties::WriteWithoutResponse))?
             GattWriteOption::WriteWithoutResponse:GattWriteOption::WriteWithResponse;
-        if(wait(tx.WriteValueAsync(writer.DetachBuffer(),mode))!=GattCommunicationStatus::Success)
+        if(wait(tx.WriteValueAsync(writer.DetachBuffer(),mode),4s,L"发送语音命令超时")!=GattCommunicationStatus::Success)
             throw Problem{L"遥控器拒绝语音命令"};
     };
-    Hid hid;bool hasKeys=hid.open(target)&&hid.begin();
+    Hid hid;bool hasKeys=target.hasHid&&hid.open(target)&&hid.begin();
     KeyTap tap;
     KeyMux mux;
     bool usingTap=tap.attach(tx.AttributeHandle(),audio.AttributeHandle(),control.AttributeHandle());
+    if(!hasKeys&&!usingTap){
+        std::wstring reason=target.hasHid?L"按键接口均不可用":L"已配对但 HID 子节点离线，请短按方向键唤醒";
+        if(!tap.lastError().empty())reason+=L" · "+tap.lastError();
+        throw Problem{std::move(reason)};
+    }
     // Let the service register this exact connection before the matching
     // capability request goes out. Windows' standard HID path remains active.
     if(usingTap)std::this_thread::sleep_for(225ms);
     if(stop.stop_requested())return;
     send(Voice::caps());
-    fn({Type::Connected,Key::Unknown,{},usingTap?
-        (keysOnly?L"补键服务已连接，等待按键":L"语音已连接 · 补键服务已连接"):
-        (hasKeys?L"仅标准按键通道，补键服务未连接":L"按键接口均不可用")});
+    std::wstring statusText;
+    if(usingTap){
+        if(!target.hasHid)statusText=L"HID 子节点离线 · 已发起补键绑定请求（等待首条补键报告）";
+        else if(keysOnly)statusText=L"已发起补键绑定请求（等待首条补键报告）";
+        else statusText=L"语音已连接 · 已发起补键绑定请求（等待首条补键报告）";
+    }else{
+        statusText=L"仅标准按键通道";
+        if(!tap.lastError().empty())statusText+=L" · "+tap.lastError();
+    }
+    fn({Type::Connected,Key::Unknown,{},statusText});
+    bool sawTapKey=false,detached=false;
+    RebindState rebind;
     auto native=[&](Signal e){
         if(e.type!=Type::Up&&e.type!=Type::Down)return;
         mux.edge(e.key,e.type==Type::Down,Route::Native,[&](Key k,bool down){fn({down?Type::Down:Type::Up,k,{},L"标准"});});
@@ -208,34 +237,77 @@ void connect(std::stop_token stop,const Callback& fn,bool inspectOnly=false,bool
     auto recovered=[&](Reading msg){
         if(msg.kind==Notice::Detached||msg.kind==Notice::Unavailable){
             mux.clear();fn({Type::KeyCancel});
-            fn({Type::KeyStatus,Key::Unknown,{},msg.kind==Notice::Detached?L"补键绑定已断开":L"补键服务未提供按键"});
-            if(msg.kind==Notice::Detached)throw Problem{L"正在重新绑定补键服务"};
+            if(msg.kind==Notice::Detached){
+                sawTapKey=false;detached=true;rebind.clearPending();
+                fn({Type::KeyStatus,Key::Unknown,{},hasKeys?L"补键已解绑，保留标准按键并尝试重绑":L"补键已解绑，正在原位重绑"});
+                return;
+            }
+            sawTapKey=false;
+            fn({Type::KeyStatus,Key::Unknown,{},L"补键服务未提供按键"});
             return;
+        }
+        if(msg.kind==Notice::Key&&!sawTapKey){
+            sawTapKey=true;
+            rebind.onConfirmedKey();
+            fn({Type::KeyStatus,Key::Unknown,{},L"已收到有效补键报告（通道已确认）"});
         }
         mux.report(msg,[&](Key k,bool down){fn({down?Type::Down:Type::Up,k,{},L"补键"});},
                         [&](Key k){fn({Type::KeyCancel,k});});
     };
     Voice voice;
+    DiagRate diagRate;
+    KeyDiagnostics lastKeyDiag{};
+    auto emitDiag=[&](Ms now,bool force,bool includeNoControl){
+        const KeyDiagnostics& kd=usingTap?tap.diagnostics():lastKeyDiag;
+        if(usingTap)lastKeyDiag=kd;
+        auto combined=combineDiag(formatKeyDiag(kd),formatVoiceDiag(voice.diag,includeNoControl));
+        if(diagRate.shouldEmit(combined,now,force))fn({Type::Diag,Key::Unknown,{},combined});
+    };
     auto edge=[&](Edge e){
         if(e.end)fn({Type::End});
         if(e.begin)fn({Type::Start});
         send(e.command);
     };
-    HANDLE waits[3]={q->ready.get(),nullptr,nullptr};
-    DWORD nwait=1;
-    const DWORD hidIndex=hasKeys?nwait:MAXDWORD;
-    if(hasKeys)waits[nwait++]=hid.complete.get();
-    const DWORD tapIndex=usingTap?nwait:MAXDWORD;
-    if(usingTap)waits[nwait++]=tap.event();
+    HANDLE waits[3]={};
+    DWORD nwait=0,hidIndex=MAXDWORD,tapIndex=MAXDWORD;
+    auto rebuildWaits=[&](){
+        nwait=0;waits[nwait++]=q->ready.get();
+        hidIndex=hasKeys?nwait:MAXDWORD;
+        if(hasKeys)waits[nwait++]=hid.complete.get();
+        tapIndex=usingTap?nwait:MAXDWORD;
+        if(usingTap)waits[nwait++]=tap.event();
+    };
+    rebuildWaits();
     Ms inspect=0;
     try {
         while(!stop.stop_requested()){
-            auto result=WaitForMultipleObjects(nwait,waits,FALSE,voice.live?45:175);
+            DWORD waitMs=voice.live?45:175;
+            auto shrinkWait=[&](Ms targetTime){
+                auto cur=GetTickCount64();
+                Ms diff=targetTime>cur?targetTime-cur:0;
+                if(diff<waitMs)waitMs=static_cast<DWORD>(diff);
+            };
+            if(!usingTap&&rebind.retryAt)shrinkWait(rebind.retryAt);
+            if(usingTap&&rebind.capsPending&&!voice.live)shrinkWait(rebind.capsAt);
+            auto result=WaitForMultipleObjects(nwait,waits,FALSE,waitMs);
             if(result==WAIT_FAILED)throw Problem{L"蓝牙通知中断"};
             if(result==WAIT_OBJECT_0+hidIndex&&!hid.poll(native))throw Problem{L"按键接口断开"};
             if(result==WAIT_OBJECT_0+tapIndex){
                 tap.drain(recovered);
-                if(!tap.live())throw Problem{L"补键服务连接中断"};
+                lastKeyDiag=tap.diagnostics();
+                emitDiag(GetTickCount64(),false,false);
+                if(detached||!tap.live()){
+                    emitDiag(GetTickCount64(),true,false);
+                    if(!detached){mux.clear();fn({Type::KeyCancel});}
+                    detached=false;tap.close();usingTap=false;sawTapKey=false;
+                    rebuildWaits();
+                    if(dev.ConnectionStatus()!=BluetoothConnectionStatus::Connected)
+                        throw Problem{L"蓝牙链路已断开，正在重连"};
+                    if(!rebind.scheduleRetry(GetTickCount64())){
+                        if(!hasKeys)throw Problem{L"补键重绑次数已达上限，正在重连"};
+                        fn({Type::KeyStatus,Key::Unknown,{},L"补键已停止，仅保留标准按键通道"});
+                    }
+                }
             }
             if(q->overflow)throw Problem{L"音频队列超时"};
             if(result==WAIT_OBJECT_0){
@@ -251,10 +323,41 @@ void connect(std::stop_token stop,const Callback& fn,bool inspectOnly=false,bool
                         edge(voice.control(e.data,GetTickCount64()));
                     }
                 }
+                emitDiag(GetTickCount64(),false,false);
             }
             auto now=GetTickCount64();
+            if(!usingTap&&rebind.retryDue(now)&&rebind.beginAttempt()){
+                if(dev.ConnectionStatus()!=BluetoothConnectionStatus::Connected)
+                    throw Problem{L"蓝牙链路已断开，正在重连"};
+                if(tap.attach(tx.AttributeHandle(),audio.AttributeHandle(),control.AttributeHandle())){
+                    usingTap=true;sawTapKey=false;rebuildWaits();
+                    rebind.onAttached(GetTickCount64());
+                    fn({Type::KeyStatus,Key::Unknown,{},voice.live?L"补键重绑已发起，待语音结束后补发绑定请求":L"补键重绑已发起，等待补发绑定请求"});
+                }else if(rebind.scheduleRetry(GetTickCount64())){
+                    wchar_t hdr[64]{};
+                    swprintf_s(hdr,L"补键重绑第 %u/%u 次失败，%ums 后重试",rebind.tries,RebindState::maxRetries,RebindState::retryDelayMs);
+                    std::wstring msg=hdr;
+                    if(!tap.lastError().empty())msg+=L" · "+tap.lastError();
+                    fn({Type::KeyStatus,Key::Unknown,{},msg});
+                }else if(!hasKeys){
+                    std::wstring msg=L"补键重绑失败（已达上限）";
+                    if(!tap.lastError().empty())msg+=L" · "+tap.lastError();
+                    throw Problem{std::move(msg)};
+                }else{
+                    std::wstring msg=L"补键重绑失败（已达上限），保留标准按键";
+                    if(!tap.lastError().empty())msg+=L" · "+tap.lastError();
+                    fn({Type::KeyStatus,Key::Unknown,{},msg});
+                }
+            }
             if(voice.expired(now)){
                 auto close=voice.stop();fn({Type::Cancel});send(close.command);
+                emitDiag(now,true,false);
+            }
+            if(usingTap&&rebind.takeCapsIfDue(now,voice.live)){
+                if(dev.ConnectionStatus()!=BluetoothConnectionStatus::Connected)
+                    throw Problem{L"蓝牙链路已断开，正在重连"};
+                send(Voice::caps());
+                fn({Type::KeyStatus,Key::Unknown,{},L"已补发绑定请求（等待首条补键报告）"});
             }
             if(now-inspect>1000){
                 inspect=now;
@@ -262,15 +365,17 @@ void connect(std::stop_token stop,const Callback& fn,bool inspectOnly=false,bool
             }
         }
     }catch(...){
+        emitDiag(GetTickCount64(),true,true);
         if(voice.live)try{send(voice.stop().command);}catch(...){}
         throw;
     }
+    emitDiag(GetTickCount64(),true,true);
     if(voice.live)try{send(voice.stop().command);}catch(...){}
 }
 }
 DeviceInfo probeDevice(){
     auto d=targets();Hid h;
-    return {static_cast<unsigned>(d.size()),d.size()==1&&h.open(d[0])};
+    return {static_cast<unsigned>(d.size()),d.size()==1&&d[0].hasHid&&h.open(d[0])};
 }
 int checkGatt(){
     int rc=0;
@@ -279,7 +384,7 @@ int checkGatt(){
         connect({},[](Signal){},true);
         winrt::uninit_apartment();
     }catch(const Problem& p){
-        char msg[240]{};WideCharToMultiByte(CP_UTF8,0,p.note,-1,msg,sizeof(msg),nullptr,nullptr);
+        char msg[240]{};WideCharToMultiByte(CP_UTF8,0,p.note.c_str(),-1,msg,sizeof(msg),nullptr,nullptr);
         printf("Probe state: %s\n",msg);rc=2;
     }catch(const winrt::hresult_error& e){printf("Probe HRESULT=%08X\n",unsigned(e.code().value));rc=3;}catch(...){rc=4;}
     return rc;
@@ -288,15 +393,22 @@ void Link::start(Callback fn,bool keysOnly){
     thread=std::jthread([fn=std::move(fn),keysOnly](std::stop_token stop){
         try{
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            unsigned failures=0;
+            auto wrapped=[&](Signal s){
+                if(s.type==Type::Connected)failures=0;
+                fn(std::move(s));
+            };
             while(!stop.stop_requested()){
                 std::wstring msg=L"蓝牙连接断开";
-                try{connect(stop,fn,false,keysOnly);}
+                try{connect(stop,wrapped,false,keysOnly);}
                 catch(const Problem& p){msg=p.note;}
                 catch(const winrt::hresult_error& e){wchar_t code[48]{};swprintf_s(code,L"蓝牙等待重连 · %08X",unsigned(e.code().value));msg=code;}
                 catch(...){msg=L"请检查遥控器状态";}
                 if(stop.stop_requested())break;
                 fn({Type::Lost,Key::Unknown,{},msg});
-                for(int i=0;i<30&&!stop.stop_requested();++i)std::this_thread::sleep_for(100ms);
+                unsigned waitMs=reconnectBackoffMs(failures++);
+                for(unsigned elapsed=0;elapsed<waitMs&&!stop.stop_requested();elapsed+=100)
+                    std::this_thread::sleep_for(100ms);
             }
             winrt::uninit_apartment();
         }catch(...){fn({Type::Lost,Key::Unknown,{},L"无法启动蓝牙服务"});}
